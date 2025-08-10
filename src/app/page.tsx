@@ -18,9 +18,6 @@ export default function Home() {
   const [configInfo, setConfigInfo] = useState("暂无配置信息");
   const [ipv6List, setIpv6List] = useState("暂无IPv6地址");
   const [isLoading, setIsLoading] = useState(false);
-  const [isChecking, setIsChecking] = useState(false);
-  const [proxyStatus, setProxyStatus] = useState<{[key: string]: {delay: number, status: string}}>({});
-  const [exportFormat, setExportFormat] = useState("json");
   const [proxyLinks, setProxyLinks] = useState<{endpoint: string, link: string}[]>([]);
   const [copiedLink, setCopiedLink] = useState("");
 
@@ -176,60 +173,28 @@ export default function Home() {
     }
   };
 
-  // 导出配置功能
-  const handleExportConfig = async () => {
-    try {
-      const response = await fetch(`/api/xray/config/export?format=${exportFormat}`);
-      
-      if (response.ok) {
-        const data = await response.blob();
-        const url = window.URL.createObjectURL(data);
-        const a = document.createElement('a');
-        a.style.display = 'none';
-        a.href = url;
-        a.download = `xray-config.${exportFormat}`;
-        document.body.appendChild(a);
-        a.click();
-        window.URL.revokeObjectURL(url);
-        a.remove();
-      } else {
-        const error = await response.json();
-        alert(`导出配置失败: ${error.message}`);
-      }
-    } catch (error) {
-      console.error("导出配置时出错", error);
-      alert("导出配置时发生错误");
-    }
-  };
 
-  // 检测代理可用性功能
-  const handleCheckProxy = async () => {
-    setIsChecking(true);
-    setProxyStatus({});
-    try {
-      const response = await fetch("/api/xray/check");
-      
-      if (response.ok) {
-        const data = await response.json();
-        setProxyStatus(data.results);
-      } else {
-        const error = await response.json();
-        alert(`检测代理可用性失败: ${error.message}`);
-      }
-    } catch (error) {
-      console.error("检测代理可用性时出错", error);
-      alert("检测代理可用性时发生错误");
-    } finally {
-      setIsChecking(false);
-    }
-  };
 
   // 复制链接到剪贴板
   const copyToClipboard = async (text: string, endpoint: string) => {
     try {
-      await navigator.clipboard.writeText(text);
-      setCopiedLink(endpoint);
-      setTimeout(() => setCopiedLink(""), 2000); // 2秒后清除复制状态
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+        setCopiedLink(endpoint);
+        setTimeout(() => setCopiedLink(""), 2000); // 2秒后清除复制状态
+      } else {
+        // 回退方案，使用传统方法
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+        setCopiedLink(endpoint);
+        setTimeout(() => setCopiedLink(""), 2000);
+      }
     } catch (err) {
       console.error('复制失败:', err);
       alert('复制失败，请手动复制');
@@ -441,71 +406,7 @@ export default function Home() {
           </div>
         </section>
         
-        {/* 配置导出和检测部分 */}
-        <section className="p-6 bg-white dark:bg-gray-800 rounded-lg shadow-sm md:col-span-2">
-          <h2 className="text-2xl font-bold mb-4">配置导出与检测</h2>
-          <div className="space-y-4">
-            <div>
-              <h3 className="text-xl font-semibold mb-2">配置导出</h3>
-              <div className="flex items-center gap-4 mb-4">
-                <select
-                  value={exportFormat}
-                  onChange={(e) => setExportFormat(e.target.value)}
-                  className="rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
-                >
-                  <option value="json">JSON格式</option>
-                  <option value="txt">文本格式</option>
-                  <option value="toml">TOML格式</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={handleExportConfig}
-                  className="rounded-full bg-purple-600 text-white px-4 py-2 font-medium hover:bg-purple-700 transition-colors"
-                >
-                  一键导出配置
-                </button>
-              </div>
-            </div>
-            
-            <div>
-              <h3 className="text-xl font-semibold mb-2">代理可用性检测</h3>
-              <button
-                type="button"
-                onClick={handleCheckProxy}
-                disabled={isChecking}
-                className="rounded-full bg-orange-600 text-white px-4 py-2 font-medium hover:bg-orange-700 transition-colors disabled:bg-orange-400 mb-4"
-              >
-                {isChecking ? "检测中..." : "检测代理可用性"}
-              </button>
-              
-              {Object.keys(proxyStatus).length > 0 && (
-                <div className="bg-gray-100 dark:bg-gray-900 p-4 rounded-md">
-                  <h4 className="font-semibold mb-2">检测结果</h4>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {Object.entries(proxyStatus).map(([endpoint, result]) => (
-                      <div 
-                        key={endpoint}
-                        className={`p-3 rounded-md border ${
-                          result.status === "success" ? "border-green-500 bg-green-50 dark:bg-green-900/20" : "border-red-500 bg-red-50 dark:bg-red-900/20"
-                        }`}
-                      >
-                        <p className="font-medium">{endpoint}</p>
-                        <div className="flex justify-between items-center mt-1">
-                          <span className={result.status === "success" ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400"}>
-                            {result.status === "success" ? `延迟: ${result.delay}ms` : "连接失败"}
-                          </span>
-                          <div className={`w-3 h-3 rounded-full ${
-                            result.status === "success" ? "bg-green-500" : "bg-red-500"
-                          }`}></div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
+
         
         <section className="p-6 bg-white dark:bg-gray-800 rounded-lg shadow-sm md:col-span-2">
           <h2 className="text-2xl font-bold mb-4">代理状态</h2>
