@@ -11,12 +11,12 @@ import { setTimeout } from 'timers/promises';
 const execPromise = promisify(exec);
 
 // 测试代理连通性的函数
-async function checkProxy(type: string, host: string, port: number, username?: string, password?: string, uuid?: string, wsPath?: string): Promise<{ delay: number, status: string }> {
+async function checkProxy(type: string, host: string, port: number, username?: string, password?: string, uuid?: string, wsPath?: string, testUrl?: string): Promise<{ delay: number, status: string }> {
   try {
     if (type === 'socks') {
-      return await checkSocksProxy(host, port, username, password);
+      return await checkSocksProxy(host, port, username, password, testUrl);
     } else if (type === 'vmess') {
-      return await checkVmessProxy(host, port, uuid, wsPath);
+      return await checkVmessProxy(host, port, uuid, wsPath, testUrl);
     } else {
       throw new Error('不支持的代理类型');
     }
@@ -30,7 +30,7 @@ async function checkProxy(type: string, host: string, port: number, username?: s
 }
 
 // 检测Socks5代理
-async function checkSocksProxy(host: string, port: number, username?: string, password?: string): Promise<{ delay: number, status: string }> {
+async function checkSocksProxy(host: string, port: number, username?: string, password?: string, testUrl: string = 'https://www.google.com'): Promise<{ delay: number, status: string }> {
   const startTime = Date.now();
   
   try {
@@ -41,7 +41,7 @@ async function checkSocksProxy(host: string, port: number, username?: string, pa
     const formattedHost = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost;
     
     // 使用curl通过SOCKS5代理访问测试网站
-    const testCmd = `curl -s -o /dev/null -w "%{time_total}" --connect-timeout 5 -x socks5://${username}:${password}@${formattedHost}:${port} https://www.google.com`;
+    const testCmd = `curl -s -o /dev/null -w "%{time_total}" --connect-timeout 5 -x socks5://${username}:${password}@${formattedHost}:${port} ${testUrl}`;
     
     console.log(`执行测试命令: ${testCmd}`);
     
@@ -63,7 +63,7 @@ async function checkSocksProxy(host: string, port: number, username?: string, pa
 }
 
 // 检测VMess代理
-async function checkVmessProxy(host: string, port: number, uuid?: string, wsPath?: string): Promise<{ delay: number, status: string }> {
+async function checkVmessProxy(host: string, port: number, uuid?: string, wsPath?: string, testUrl: string = 'https://www.google.com'): Promise<{ delay: number, status: string }> {
   try {
     // 对于VMess，我们可以使用v2ray测试，但这里简化为检查连接端口是否开放
     // 实际应用中可以使用v2ray/xray命令行工具进行测试
@@ -113,8 +113,17 @@ async function checkVmessProxy(host: string, port: number, uuid?: string, wsPath
   }
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
+    // 获取请求URL和测试URL参数
+    const url = new URL(request.url);
+    const testUrl = url.searchParams.get('testUrl') || 'https://www.google.com';
+    
+    // 可选：添加IPv6专用测试网站
+    const testIPv6 = url.searchParams.get('testIPv6') === 'true';
+    const ipv6TestUrl = 'https://ipv6.google.com';
+    const actualTestUrl = testIPv6 ? ipv6TestUrl : testUrl;
+    
     // 检查配置文件是否存在
     if (!existsSync('/etc/xrayL/config.json')) {
       return NextResponse.json(
@@ -140,15 +149,16 @@ export async function GET() {
       await setTimeout(index * 200);
       
       if (type === 'socks') {
-        results[endpoint] = await checkProxy(type, ip, port, socksUsername, socksPassword);
+        results[endpoint] = await checkProxy(type, ip, port, socksUsername, socksPassword, undefined, undefined, actualTestUrl);
       } else if (type === 'vmess') {
-        results[endpoint] = await checkProxy(type, ip, port, undefined, undefined, uuid, wsPath);
+        results[endpoint] = await checkProxy(type, ip, port, undefined, undefined, uuid, wsPath, actualTestUrl);
       }
     });
     
     await Promise.all(checkPromises);
     
     return NextResponse.json({
+      testUrl: actualTestUrl,
       results
     });
   } catch (error) {
