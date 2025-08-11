@@ -28,6 +28,13 @@ export default function Home() {
   const [checkingEndpoint, setCheckingEndpoint] = useState("");
   const [checkResults, setCheckResults] = useState<{[key: string]: {status: string, delay: number} | null}>({});
   const [statusRefreshInterval, setStatusRefreshInterval] = useState(5000); // 默认5秒刷新一次
+  const [useHeTunnel, setUseHeTunnel] = useState(false);
+  const [heRemote, setHeRemote] = useState("216.66.86.114");
+  const [heLocalIPv4, setHeLocalIPv4] = useState("");
+  const [heClientIPv6, setHeClientIPv6] = useState("");
+  const [heServerIPv6, setHeServerIPv6] = useState("");
+  const [heStatus, setHeStatus] = useState<{enabled: boolean, ifaceUp: boolean, defaultV6?: string} | null>(null);
+  const [heYaml, setHeYaml] = useState("");
 
   useEffect(() => {
     // 加载初始状态
@@ -35,6 +42,7 @@ export default function Home() {
     fetchConfigInfo();
     fetchIpv6List();
     fetchSystemInfo(); // 新增：获取系统网络信息
+    fetchHeTunnelStatus();
 
     // 设置定时器定期刷新状态
     const statusTimer = setInterval(fetchXrayStatus, statusRefreshInterval);
@@ -51,6 +59,14 @@ export default function Home() {
       setStatusRefreshInterval(5000);
     }
   }, [xrayStatus]);
+
+  // 当系统没有原生 IPv6 前缀时，提示可用 HE 隧道
+  useEffect(() => {
+    if (ipv6Prefixes.length === 0 && (!heStatus || !heStatus.ifaceUp)) {
+      // 自动打开隧道面板，但不打断用户
+      setUseHeTunnel(true);
+    }
+  }, [ipv6Prefixes, heStatus]);
 
   const fetchXrayStatus = async () => {
     try {
@@ -507,7 +523,160 @@ export default function Home() {
     }
   };
 
+  const createHeTunnel = async () => {
+    if (heYaml.trim()) {
+      // 直接 YAML 应用
+      setIsLoading(true);
+      try {
+        const res = await fetch('/api/network/ipv6-tunnel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ yaml: heYaml })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.message || 'YAML 应用失败');
+        await fetchSystemInfo();
+        await fetchIpv6List();
+        await fetchHeTunnelStatus();
+        alert('YAML 已应用');
+      } catch (e) {
+        console.error('应用 HE YAML 失败', e);
+        alert(`应用失败: ${e instanceof Error ? e.message : '未知错误'}`);
+      } finally {
+        setIsLoading(false);
+      }
+      return;
+    }
 
+    if (!heRemote || !heLocalIPv4 || !heClientIPv6 || !heServerIPv6) {
+      alert('请填写 HE 隧道的所有参数，或粘贴完整 YAML');
+      return;
+    }
+    setIsLoading(true);
+    try {
+      const res = await fetch('/api/network/ipv6-tunnel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          remote: heRemote,
+          local: heLocalIPv4,
+          clientIPv6: heClientIPv6,
+          serverIPv6: heServerIPv6
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || '创建隧道失败');
+      await fetchSystemInfo();
+      await fetchIpv6List();
+      await fetchHeTunnelStatus();
+      alert('HE 隧道创建完成');
+    } catch (e) {
+      console.error('创建 HE 隧道失败', e);
+      alert(`创建失败: ${e instanceof Error ? e.message : '未知错误'}`);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const deleteHeTunnel = async () => {
+    if (!confirm('确定删除 HE 隧道配置吗？')) return;
+    setIsLoading(true);
+    try {
+      const res = await fetch('/api/network/ipv6-tunnel', { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || '删除失败');
+      await fetchSystemInfo();
+      await fetchIpv6List();
+      await fetchHeTunnelStatus();
+      alert('HE 隧道已删除');
+    } catch (e) {
+      console.error('删除 HE 隧道失败', e);
+      alert(`删除失败: ${e instanceof Error ? e.message : '未知错误'}`);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // 一键切换到 HE 隧道：生成+应用IPv6并重建Xray配置
+  const switchToHeTunnel = async () => {
+    if (!heStatus || !heStatus.ifaceUp) {
+      alert('HE 隧道未就绪');
+      return;
+    }
+    setIsLoading(true);
+    try {
+      const tunnelPrefix = (await (await fetch('/api/network/ipv6-tunnel')).json()).tunnelPrefix64 || heStatus.defaultV6;
+      if (!tunnelPrefix || typeof tunnelPrefix !== 'string') {
+        throw new Error('未能获取隧道 /64 前缀');
+      }
+
+      // 生成地址
+      const genRes = await fetch('/api/network/ipv6-prefix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prefix: tunnelPrefix, count: portCount, interface: 'he-ipv6' })
+      });
+      const genData = await genRes.json();
+      if (!genRes.ok) throw new Error(genData.message || '生成IPv6失败');
+      const commands = Array.isArray(genData.commands) ? genData.commands : [genData.commands].filter(Boolean);
+      if (!commands.length) throw new Error('生成的IPv6命令为空');
+      setIpv6Prefix(tunnelPrefix);
+      setNetworkInterface('he-ipv6');
+      setIpv6Commands(commands.join('\n'));
+
+      // 应用地址
+      const applyRes = await fetch('/api/network/ipv6', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ commands })
+      });
+      const applyData = await applyRes.json();
+      if (!applyRes.ok) throw new Error(applyData.message || '应用IPv6失败');
+
+      // 重新应用 Xray 配置，强制携带隧道参数
+      const cfgBody: any = {
+        type: proxyType,
+        startPort,
+        ...(proxyType === 'socks' ? { socksUsername, socksPassword } : { uuid: uuid || undefined, wsPath }),
+        ipv6Prefix: tunnelPrefix,
+        ipv6Count: portCount,
+        networkInterface: 'he-ipv6'
+      };
+      const cfgRes = await fetch('/api/xray/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(cfgBody)
+      });
+      const cfgData = await cfgRes.json();
+      if (!cfgRes.ok) throw new Error(cfgData.message || '应用Xray配置失败');
+
+      await fetchXrayStatus();
+      await fetchConfigInfo();
+      await fetchIpv6List();
+      alert('已切换到 HE 隧道出站');
+    } catch (e) {
+      console.error('切换到 HE 隧道失败', e);
+      alert(`切换失败: ${e instanceof Error ? e.message : '未知错误'}`);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const fetchHeTunnelStatus = async () => {
+    try {
+      const res = await fetch('/api/network/ipv6-tunnel');
+      if (res.ok) {
+        const data = await res.json();
+        setHeStatus({ enabled: data.enabled, ifaceUp: data.ifaceUp, defaultV6: data.defaultV6 });
+        if (data.tunnelPrefix64) {
+          if (!ipv6Prefix) setIpv6Prefix(data.tunnelPrefix64);
+          if (!networkInterface) setNetworkInterface('he-ipv6');
+        }
+      }
+    } catch (e) {
+      console.error('获取HE隧道状态失败', e);
+    }
+  };
 
   // 复制链接到剪贴板
   const copyToClipboard = async (text: string, endpoint: string) => {
@@ -1015,7 +1184,119 @@ export default function Home() {
           </div>
         </section>
         
+        <section className="p-6 bg-white dark:bg-gray-800 rounded-lg shadow-sm md:col-span-2">
+          <h2 className="text-2xl font-bold mb-4">IPv6 隧道（HE.NET）</h2>
+          <div className="space-y-4">
+            <div className="mb-2 text-sm text-gray-600 dark:text-gray-300">
+              当设备没有原生 IPv6 时，可以通过 HE 的 6in4 隧道获得可用 IPv6。创建后，系统会将隧道地址加入路由，并可用于代理出站。
+            </div>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={useHeTunnel} onChange={(e) => setUseHeTunnel(e.target.checked)} />
+              <span>启用隧道配置面板</span>
+              {heStatus?.ifaceUp && (
+                <span className="ml-2 text-xs px-2 py-0.5 rounded bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300">隧道已就绪</span>
+              )}
+            </label>
 
+            {useHeTunnel && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="md:col-span-2">
+                  <label className="block text-sm font-medium mb-1">粘贴完整 netplan YAML（可选）</label>
+                  <textarea
+                    className="w-full h-36 rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                    placeholder={"network:\n  version: 2\n  tunnels:\n    he-ipv6:\n      mode: sit\n      remote: 216.66.86.114\n      local: 94.103.172.1\n      addresses:\n        - \"2001:470:6c:184::2/64\"\n      routes:\n        - to: default\n          via: \"2001:470:6c:184::1\""}
+                    value={heYaml}
+                    onChange={(e) => setHeYaml(e.target.value)}
+                  />
+                  <p className="mt-1 text-xs text-gray-500">如填写此项，将直接应用 YAML，忽略下面的字段化输入。</p>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium mb-1">HE 服务器 IPv4（remote）</label>
+                  <input
+                    type="text"
+                    value={heRemote}
+                    onChange={(e) => setHeRemote(e.target.value)}
+                    placeholder="例如：216.66.86.114"
+                    className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium mb-1">本机公网 IPv4（local）</label>
+                  <input
+                    type="text"
+                    value={heLocalIPv4}
+                    onChange={(e) => setHeLocalIPv4(e.target.value)}
+                    placeholder="例如：你的服务器公网 IPv4"
+                    className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium mb-1">隧道客户端 IPv6（/64）</label>
+                  <input
+                    type="text"
+                    value={heClientIPv6}
+                    onChange={(e) => setHeClientIPv6(e.target.value)}
+                    placeholder="例如：2001:470:6c:184::2/64"
+                    className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium mb-1">隧道网关 IPv6（server）</label>
+                  <input
+                    type="text"
+                    value={heServerIPv6}
+                    onChange={(e) => setHeServerIPv6(e.target.value)}
+                    placeholder="例如：2001:470:6c:184::1"
+                    className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                  />
+                </div>
+                <div className="md:col-span-2 text-xs text-gray-500">
+                  注：若位于支持协议41的防火墙后，请使用防火墙分配的 DHCP IPv4 作为 local，而不是提交给 HE 的 IPv4。
+                </div>
+                <div className="flex gap-2 md:col-span-2">
+                  <button
+                    type="button"
+                    onClick={createHeTunnel}
+                    disabled={isLoading}
+                    className="rounded-full bg-blue-600 text-white px-4 py-2 font-medium hover:bg-blue-700 transition-colors disabled:bg-blue-400"
+                  >
+                    {isLoading ? '处理中...' : '创建/更新隧道并应用'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={deleteHeTunnel}
+                    disabled={isLoading}
+                    className="rounded-full bg-red-600 text-white px-4 py-2 font-medium hover:bg-red-700 transition-colors disabled:bg-red-400"
+                  >
+                    {isLoading ? '处理中...' : '删除隧道配置'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={switchToHeTunnel}
+                    disabled={isLoading || !(heStatus && heStatus.ifaceUp)}
+                    className="rounded-full bg-green-600 text-white px-4 py-2 font-medium hover:bg-green-700 transition-colors disabled:bg-green-400"
+                  >
+                    {isLoading ? '处理中...' : '一键切换到HE隧道出站'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={fetchHeTunnelStatus}
+                    className="rounded-full bg-gray-200 dark:bg-gray-700 px-4 py-2 hover:bg-gray-300 dark:hover:bg-gray-600"
+                  >
+                    刷新状态
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {heStatus && (
+              <div className="text-sm text-gray-600 dark:text-gray-300">
+                <div>启用: {heStatus.enabled ? '是' : '否'}，接口: he-ipv6，状态: {heStatus.ifaceUp ? 'UP' : 'DOWN'}</div>
+                {heStatus.defaultV6 && <div>默认 IPv6 网关: {heStatus.defaultV6}</div>}
+              </div>
+            )}
+          </div>
+        </section>
         
         <section className="p-6 bg-white dark:bg-gray-800 rounded-lg shadow-sm md:col-span-2">
           <h2 className="text-2xl font-bold mb-4">代理状态</h2>

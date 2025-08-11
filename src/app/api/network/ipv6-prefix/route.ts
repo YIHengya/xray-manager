@@ -65,8 +65,8 @@ export async function POST(request: Request) {
       );
     }
 
-    // 验证网卡名称
-    if (!/^[a-zA-Z0-9]+$/.test(networkInterface)) {
+    // 放宽网卡名称校验，允许常见字符（字母数字、-、_、.、:）
+    if (!/^[a-zA-Z0-9._:-]+$/.test(networkInterface)) {
       return NextResponse.json(
         { message: '网卡名称无效' },
         { status: 400 }

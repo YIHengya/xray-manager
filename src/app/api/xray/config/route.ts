@@ -109,8 +109,10 @@ export async function POST(request: Request) {
     }
     
     // 计算有效的 IPv6 配置（允许复用已有配置或设置合理默认）
-    const effectiveIpv6Prefix: string | undefined = ipv6Prefix || existingConfig?.ipv6Prefix;
-    const effectiveNetworkInterface: string | undefined = networkInterface || existingConfig?.networkInterface;
+    const providedIpv6Prefix = typeof ipv6Prefix === 'string' && ipv6Prefix.trim() !== '';
+    const providedNetworkInterface = typeof networkInterface === 'string' && networkInterface.trim() !== '';
+    let effectiveIpv6Prefix: string | undefined = providedIpv6Prefix ? ipv6Prefix : (existingConfig?.ipv6Prefix);
+    let effectiveNetworkInterface: string | undefined = providedNetworkInterface ? networkInterface : (existingConfig?.networkInterface);
     let effectiveIpv6Count: number | undefined = (ipv6Count !== undefined && ipv6Count !== null)
       ? Number(ipv6Count)
       : (existingConfig?.ipv6Count !== undefined ? Number(existingConfig.ipv6Count) : undefined);
@@ -119,6 +121,33 @@ export async function POST(request: Request) {
     if (effectiveIpv6Prefix && effectiveNetworkInterface && (effectiveIpv6Count === undefined || isNaN(effectiveIpv6Count))) {
       effectiveIpv6Count = 5;
     }
+ 
+    // 若未提供 IPv6 前缀或网卡，且 he-ipv6 存在，则自动使用隧道参数
+    try {
+      const { stdout: heLink } = await execPromise('ip -6 addr show he-ipv6');
+      const heUp = heLink.trim().length > 0;
+      if (heUp) {
+        if (!providedNetworkInterface) {
+          effectiveNetworkInterface = 'he-ipv6';
+        }
+        if (!providedIpv6Prefix) {
+          try {
+            const { stdout: heV6 } = await execPromise("ip -6 addr show he-ipv6 | grep 'inet6' | grep -v 'fe80' | awk '{print $2}' | head -n 1");
+            const v6withMask = heV6.trim();
+            if (v6withMask) {
+              const base = v6withMask.split('/')[0];
+              const parts = base.split(':');
+              if (parts.length >= 4) {
+                effectiveIpv6Prefix = parts.slice(0, 4).join(':') + '::/64';
+              }
+            }
+          } catch (_) {}
+        }
+        if (effectiveIpv6Prefix && (effectiveIpv6Count === undefined || isNaN(effectiveIpv6Count))) {
+          effectiveIpv6Count = 5;
+        }
+      }
+    } catch (_) {}
     
     // 获取基本IP地址
     const { stdout: ipOutput } = await execPromise('hostname -I');
