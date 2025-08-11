@@ -3,12 +3,58 @@ import { exec } from 'child_process';
 import { promisify } from 'util';
 import fs from 'fs/promises';
 import { randomUUID } from 'crypto';
+import crypto from 'crypto';
 
 const execPromise = promisify(exec);
 
+// 随机生成IPv6地址
+function generateRandomIPv6(prefix: string, count: number): string[] {
+  const addresses: string[] = [];
+  
+  // 正确处理IPv6前缀
+  let prefixParts = prefix;
+  let prefixLength = '/64'; // 默认前缀长度
+  
+  // 提取前缀长度
+  if (prefix.includes('/')) {
+    const parts = prefix.split('/');
+    prefixParts = parts[0];
+    prefixLength = `/${parts[1]}`;
+  }
+  
+  // 移除末尾的 ::
+  if (prefixParts.endsWith('::')) {
+    prefixParts = prefixParts.slice(0, -2);
+  }
+  
+  for (let i = 0; i < count; i++) {
+    // 生成随机的接口ID (16字节)
+    const bytes = crypto.randomBytes(16);
+    const hexParts = [];
+    
+    // 将字节转换为8个16位十六进制块
+    for (let j = 0; j < 16; j += 2) {
+      const hex = bytes.readUInt16BE(j).toString(16).padStart(4, '0');
+      hexParts.push(hex);
+    }
+    
+    // 计算前缀中已有多少组
+    const prefixGroups = prefixParts.split(':').length;
+    
+    // 确保总共只有8组，使用所需数量的随机值组
+    const neededGroups = 8 - prefixGroups;
+    const usedHexParts = hexParts.slice(0, neededGroups);
+    
+    // 构建最终地址
+    addresses.push(`${prefixParts}:${usedHexParts.join(':')}`);
+  }
+  
+  return addresses;
+}
+
 export async function POST(request: Request) {
   try {
-    const { type, startPort, socksUsername, socksPassword, uuid, wsPath } = await request.json();
+    const { type, startPort, socksUsername, socksPassword, uuid, wsPath, ipv6Prefix, ipv6Count, networkInterface } = await request.json();
     
     // 验证必要参数
     if (!type || !startPort) {
@@ -53,26 +99,65 @@ export async function POST(request: Request) {
       }
     }
     
-    // 获取IP地址
+    // 获取基本IP地址
     const { stdout: ipOutput } = await execPromise('hostname -I');
-    const ipAddresses = ipOutput.trim().split(' ').filter(Boolean);
+    let ipAddresses = ipOutput.trim().split(' ').filter(Boolean);
+    
+    // 如果提供了IPv6前缀，生成IPv6地址
+    let ipv6Addresses: string[] = [];
+    let ipv6Commands: string[] = [];
+    
+    if (ipv6Prefix && networkInterface && ipv6Count) {
+      // 确保数值范围合理
+      const count = Math.min(Math.max(1, Number(ipv6Count)), 100);
+      ipv6Addresses = generateRandomIPv6(ipv6Prefix, count);
+      
+      // 提取前缀长度
+      let prefixLength = '/64'; // 默认前缀长度
+      if (ipv6Prefix.includes('/')) {
+        prefixLength = `/${ipv6Prefix.split('/')[1]}`;
+      }
+      
+      // 生成IPv6配置命令
+      ipv6Commands = ipv6Addresses.map(addr => 
+        `sudo ip addr add ${addr}${prefixLength} dev ${networkInterface}`
+      );
+      
+      // 使用生成的IPv6地址作为主要地址列表
+      // 仅使用IPv6地址，不再混合IPv4和IPv6
+      ipAddresses = [...ipv6Addresses];
+    }
     
     // 生成配置内容
     let configContent = '';
     const finalUuid = uuid || randomUUID();
     const finalWsPath = wsPath || '/ws';
     
+    // 添加日志配置
+    configContent += `[log]\n`;
+    configContent += `loglevel = "warning"\n\n`;
+    
     for (let i = 0; i < ipAddresses.length; i++) {
+      const currentIp = ipAddresses[i];
+      const isIpv6 = currentIp.includes(':');
+      const currentPort = port + i;
+      
       configContent += `[[inbounds]]\n`;
-      configContent += `port = ${port + i}\n`;
+      configContent += `port = ${currentPort}\n`;
       configContent += `protocol = "${type}"\n`;
       configContent += `tag = "tag_${i + 1}"\n`;
+      
+      // 添加监听地址
+      if (isIpv6) {
+        configContent += `listen = "${currentIp}"\n`; // 明确绑定到IPv6地址
+      }
+      
       configContent += `[inbounds.settings]\n`;
       
       if (type === 'socks') {
         configContent += `auth = "password"\n`;
         configContent += `udp = true\n`;
-        configContent += `ip = "${ipAddresses[i]}"\n`;
+        // 移除 ip = "${currentIp}" 行，因为已经使用listen属性指定了
         configContent += `[[inbounds.settings.accounts]]\n`;
         configContent += `user = "${socksUsername}"\n`;
         configContent += `pass = "${socksPassword}"\n`;
@@ -86,12 +171,22 @@ export async function POST(request: Request) {
       }
       
       configContent += `[[outbounds]]\n`;
-      configContent += `sendThrough = "${ipAddresses[i]}"\n`;
+      // 确保IPv6地址设置sendThrough
+      if (isIpv6) {
+        configContent += `sendThrough = "${currentIp}"\n`;
+      }
       configContent += `protocol = "freedom"\n`;
       configContent += `tag = "tag_${i + 1}"\n\n`;
+      
+      // 添加高级配置
+      if (isIpv6) {
+        configContent += `[outbounds.settings]\n`;
+        configContent += `domainStrategy = "UseIPv6"\n\n`;
+      }
+      
       configContent += `[[routing.rules]]\n`;
       configContent += `type = "field"\n`;
-      configContent += `inboundTag = "tag_${i + 1}"\n`;
+      configContent += `inboundTag = ["tag_${i + 1}"]\n`;
       configContent += `outboundTag = "tag_${i + 1}"\n\n\n`;
     }
     
@@ -112,6 +207,11 @@ export async function POST(request: Request) {
       }
     }
     
+    // 保存IPv6命令，但不自动执行
+    if (ipv6Commands.length > 0) {
+      await fs.writeFile('/etc/xrayL/ipv6_commands.txt', ipv6Commands.join('\n'));
+    }
+    
     // 重启服务
     await execPromise('systemctl restart xrayL.service');
     
@@ -121,6 +221,7 @@ export async function POST(request: Request) {
       startPort: port,
       endPort: port + ipAddresses.length - 1,
       ipAddresses,
+      ipv6Commands: ipv6Commands.length > 0 ? ipv6Commands : undefined,
       ...(type === 'socks' 
         ? { socksUsername, socksPassword } 
         : { uuid: finalUuid, wsPath: finalWsPath })
@@ -130,7 +231,9 @@ export async function POST(request: Request) {
     
     return NextResponse.json({
       message: '配置成功应用',
-      config: configInfo
+      config: configInfo,
+      ipv6Commands,
+      needApplyIPv6: ipv6Commands.length > 0
     });
   } catch (error) {
     console.error('配置Xray时出错:', error);

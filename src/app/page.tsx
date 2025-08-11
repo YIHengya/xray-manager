@@ -15,31 +15,179 @@ export default function Home() {
   const [networkInterface, setNetworkInterface] = useState("eth0");
   const [ipv6Commands, setIpv6Commands] = useState("");
   const [xrayStatus, setXrayStatus] = useState("未知");
+  const [serviceDetails, setServiceDetails] = useState("");
+  const [showServiceDetails, setShowServiceDetails] = useState(false);
   const [configInfo, setConfigInfo] = useState("暂无配置信息");
   const [ipv6List, setIpv6List] = useState("暂无IPv6地址");
   const [isLoading, setIsLoading] = useState(false);
   const [proxyLinks, setProxyLinks] = useState<{endpoint: string, link: string}[]>([]);
   const [copiedLink, setCopiedLink] = useState("");
+  const [checkingEndpoint, setCheckingEndpoint] = useState("");
+  const [checkResults, setCheckResults] = useState<{[key: string]: {status: string, delay: number} | null}>({});
+  const [statusRefreshInterval, setStatusRefreshInterval] = useState(5000); // 默认5秒刷新一次
 
   useEffect(() => {
     // 加载初始状态
     fetchXrayStatus();
     fetchConfigInfo();
     fetchIpv6List();
-  }, []);
+
+    // 设置定时器定期刷新状态
+    const statusTimer = setInterval(fetchXrayStatus, statusRefreshInterval);
+    return () => clearInterval(statusTimer);
+  }, [statusRefreshInterval]); // 当刷新间隔变化时重新设置定时器
+
+  // 根据服务状态调整刷新频率
+  useEffect(() => {
+    if (xrayStatus === "启动中" || xrayStatus === "停止中") {
+      // 对于过渡状态，更频繁地刷新（1秒一次）
+      setStatusRefreshInterval(1000);
+    } else {
+      // 对于稳定状态，减少刷新频率（5秒一次）
+      setStatusRefreshInterval(5000);
+    }
+  }, [xrayStatus]);
 
   const fetchXrayStatus = async () => {
     try {
       const response = await fetch("/api/xray/status");
       if (response.ok) {
         const data = await response.json();
-        setXrayStatus(data.status === "running" ? "运行中" : "已停止");
+        // 处理更多状态
+        if (data.status === "running") {
+          setXrayStatus("运行中");
+        } else if (data.status === "stopped" || data.status === "inactive") {
+          setXrayStatus("已停止");
+        } else if (data.status === "starting" || data.status === "activating") {
+          setXrayStatus("启动中");
+        } else if (data.status === "stopping" || data.status === "deactivating") {
+          setXrayStatus("停止中");
+        } else if (data.status === "failed") {
+          setXrayStatus("启动失败");
+        } else {
+          setXrayStatus("未知");
+        }
+        
+        // 保存服务详情
+        if (data.details) {
+          setServiceDetails(data.details);
+        }
       }
     } catch (error) {
       console.error("获取Xray状态失败", error);
     }
   };
 
+  // 控制Xray服务
+  const handleXrayControl = async (action: 'start' | 'stop' | 'restart') => {
+    setIsLoading(true);
+    try {
+      const response = await fetch("/api/xray/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action })
+      });
+      
+      if (response.ok) {
+        const data = await response.json();
+        setXrayStatus(data.status === "running" ? "运行中" : "已停止");
+        alert(data.message);
+      } else {
+        const error = await response.json();
+        alert(`操作失败: ${error.message}`);
+      }
+    } catch (error) {
+      console.error("控制Xray服务失败", error);
+      alert("操作服务时发生错误");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+  
+  // 重置并重新应用配置
+  const handleResetAndReapplyConfig = async () => {
+    if (!confirm("这将删除现有配置并重新生成，确定要继续吗？")) {
+      return;
+    }
+    
+    setIsLoading(true);
+    try {
+      // 先停止服务
+      await fetch("/api/xray/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "stop" })
+      });
+      
+      // 应用当前配置
+      const configData = {
+        type: proxyType,
+        startPort,
+        ...(proxyType === "socks" 
+          ? { socksUsername, socksPassword } 
+          : { uuid: uuid || undefined, wsPath }),
+        // 添加IPv6参数
+        ipv6Prefix: ipv6Prefix || undefined,
+        ipv6Count: ipv6Count || undefined,
+        networkInterface: networkInterface || undefined
+      };
+      
+      const response = await fetch("/api/xray/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(configData)
+      });
+      
+      if (response.ok) {
+        const data = await response.json();
+        
+        // 检查是否需要应用IPv6地址
+        if (data.needApplyIPv6 && Array.isArray(data.ipv6Commands) && data.ipv6Commands.length > 0) {
+          // 存储生成的IPv6命令
+          setIpv6Commands(data.ipv6Commands.join('\n'));
+          
+          // 自动应用IPv6地址
+          try {
+            const ipv6Response = await fetch("/api/network/ipv6", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ commands: data.ipv6Commands })
+            });
+            
+            if (ipv6Response.ok) {
+              const ipv6Data = await ipv6Response.json();
+              if (ipv6Data.failedCount) {
+                console.log(`有${ipv6Data.failedCount}个IPv6地址应用失败`);
+              }
+            }
+          } catch (ipv6Error) {
+            console.error("应用IPv6地址失败", ipv6Error);
+          }
+        }
+        
+        alert("配置已重置并重新应用");
+        fetchXrayStatus();
+        fetchConfigInfo();
+        fetchIpv6List();
+        
+        // 如果配置包含IPv6，提醒用户可能需要检查
+        if (ipv6Prefix) {
+          setTimeout(() => {
+            alert("提示：如果您使用了IPv6配置，请检查IPv6地址列表确认地址是否正确应用");
+          }, 1000);
+        }
+      } else {
+        const error = await response.json();
+        throw new Error(`应用配置失败: ${error.message}`);
+      }
+    } catch (error) {
+      console.error("重置配置失败", error);
+      alert(`重置配置失败: ${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+  
   const fetchConfigInfo = async () => {
     try {
       const response = await fetch("/api/xray/config/info");
@@ -81,7 +229,11 @@ export default function Home() {
         startPort,
         ...(proxyType === "socks" 
           ? { socksUsername, socksPassword } 
-          : { uuid: uuid || undefined, wsPath })
+          : { uuid: uuid || undefined, wsPath }),
+        // 添加IPv6参数
+        ipv6Prefix: ipv6Prefix || undefined,
+        ipv6Count: ipv6Count || undefined,
+        networkInterface: networkInterface || undefined
       };
       
       const response = await fetch("/api/xray/config", {
@@ -92,9 +244,37 @@ export default function Home() {
       
       if (response.ok) {
         const data = await response.json();
-        alert("配置应用成功");
+        
+        // 检查是否需要应用IPv6地址
+        if (data.needApplyIPv6 && Array.isArray(data.ipv6Commands) && data.ipv6Commands.length > 0) {
+          // 存储生成的IPv6命令
+          setIpv6Commands(data.ipv6Commands.join('\n'));
+          
+          // 自动应用IPv6地址
+          const ipv6Response = await fetch("/api/network/ipv6", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ commands: data.ipv6Commands })
+          });
+          
+          if (ipv6Response.ok) {
+            const ipv6Data = await ipv6Response.json();
+            if (ipv6Data.failedCount) {
+              alert(`配置应用成功，但有${ipv6Data.failedCount}个IPv6地址应用失败`);
+            } else {
+              alert("配置和IPv6地址应用成功");
+            }
+          } else {
+            const error = await ipv6Response.json();
+            alert(`配置应用成功，但IPv6地址应用失败: ${error.message}`);
+          }
+        } else {
+          alert("配置应用成功");
+        }
+        
         fetchXrayStatus();
         fetchConfigInfo();
+        fetchIpv6List(); // 更新IPv6列表
       } else {
         const error = await response.json();
         alert(`配置应用失败: ${error.message}`);
@@ -115,6 +295,11 @@ export default function Home() {
         return;
       }
       
+      if (!networkInterface) {
+        alert("请输入网卡名称");
+        return;
+      }
+      
       const response = await fetch("/api/network/ipv6-prefix", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -127,9 +312,17 @@ export default function Home() {
       
       if (response.ok) {
         const data = await response.json();
-        setIpv6Commands(data.commands);
-        alert("IPv6地址已生成");
-        fetchIpv6List();
+        
+        // 确保commands是数组
+        const commands = Array.isArray(data.commands) ? data.commands : [data.commands];
+        
+        setIpv6Commands(commands.join('\n'));
+        alert(`已生成${commands.length}个IPv6地址，您可以点击"应用IPv6"来配置网络接口`);
+        
+        // 显示生成的地址
+        if (Array.isArray(data.addresses) && data.addresses.length > 0) {
+          console.log("生成的IPv6地址:", data.addresses);
+        }
       } else {
         const error = await response.json();
         alert(`生成IPv6地址失败: ${error.message}`);
@@ -137,6 +330,68 @@ export default function Home() {
     } catch (error) {
       console.error("生成IPv6地址时出错", error);
       alert("生成IPv6地址时发生错误");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // 新增: 一键生成并应用IPv6地址的函数
+  const handleOneClickIPv6 = async () => {
+    setIsLoading(true);
+    try {
+      if (!ipv6Prefix) {
+        alert("请输入IPv6前缀");
+        return;
+      }
+      
+      // 先生成IPv6
+      const genResponse = await fetch("/api/network/ipv6-prefix", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prefix: ipv6Prefix,
+          count: ipv6Count,
+          interface: networkInterface
+        })
+      });
+      
+      if (!genResponse.ok) {
+        const error = await genResponse.json();
+        throw new Error(`生成IPv6地址失败: ${error.message}`);
+      }
+      
+      const genData = await genResponse.json();
+      
+      // 确保commands是数组
+      const commands = Array.isArray(genData.commands) ? genData.commands : [genData.commands];
+      
+      // 更新UI状态
+      setIpv6Commands(commands.join('\n'));
+      
+      // 立即应用生成的IPv6
+      const applyResponse = await fetch("/api/network/ipv6", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          commands: commands
+        })
+      });
+      
+      if (applyResponse.ok) {
+        const responseData = await applyResponse.json();
+        if (responseData.failedCount) {
+          alert(`IPv6地址部分应用成功: ${commands.length - responseData.failedCount}/${commands.length}`);
+        } else {
+          alert(`IPv6地址已成功生成并应用: ${commands.length}个地址`);
+        }
+        fetchIpv6List();
+      } else {
+        const error = await applyResponse.json();
+        throw new Error(`应用IPv6地址失败: ${error.message}`);
+      }
+    } catch (error) {
+      console.error("一键生成并应用IPv6时出错", error);
+      alert(`操作失败: ${error instanceof Error ? error.message : '未知错误'}`);
     } finally {
       setIsLoading(false);
     }
@@ -150,16 +405,39 @@ export default function Home() {
         return;
       }
       
+      // 解析命令字符串为数组
+      let commandList: string[] = [];
+      if (ipv6Commands.includes('\n')) {
+        commandList = ipv6Commands.split('\n').filter(Boolean);
+      } else if (ipv6Commands.includes(';')) {
+        commandList = ipv6Commands.split(';').filter(Boolean).map(cmd => cmd.trim());
+      } else {
+        commandList = [ipv6Commands.trim()];
+      }
+      
+      // 验证所有命令
+      for (const cmd of commandList) {
+        if (!cmd.includes('ip addr add') || !cmd.includes(' dev ')) {
+          alert(`无效的IPv6命令: ${cmd}`);
+          return;
+        }
+      }
+      
       const response = await fetch("/api/network/ipv6", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          commands: ipv6Commands
+          commands: commandList
         })
       });
       
       if (response.ok) {
-        alert("IPv6地址已应用");
+        const data = await response.json();
+        if (data.failedCount) {
+          alert(`IPv6地址部分应用成功: ${commandList.length - data.failedCount}/${commandList.length}`);
+        } else {
+          alert(`IPv6地址已应用: ${commandList.length}个地址`);
+        }
         fetchIpv6List();
       } else {
         const error = await response.json();
@@ -198,6 +476,86 @@ export default function Home() {
     } catch (err) {
       console.error('复制失败:', err);
       alert('复制失败，请手动复制');
+    }
+  };
+
+  // 检测代理连接
+  const checkEndpoint = async (endpoint: string) => {
+    setCheckingEndpoint(endpoint);
+    setCheckResults(prev => ({...prev, [endpoint]: null}));
+    
+    try {
+      const [host, port] = endpoint.split(':');
+      const response = await fetch(`/api/xray/check?host=${host}&port=${port}`);
+      if (response.ok) {
+        const data = await response.json();
+        
+        if (data.results && data.results[endpoint]) {
+          const result = data.results[endpoint];
+          setCheckResults(prev => ({
+            ...prev, 
+            [endpoint]: {
+              status: result.status === 'success' ? '正常' : (result.status === 'timeout' ? '超时' : '失败'),
+              delay: result.delay
+            }
+          }));
+        } else {
+          // 找不到特定端点的结果
+          setCheckResults(prev => ({
+            ...prev, 
+            [endpoint]: {status: '未知', delay: -1}
+          }));
+        }
+      } else {
+        setCheckResults(prev => ({
+          ...prev, 
+          [endpoint]: {status: '检测失败', delay: -1}
+        }));
+      }
+    } catch (error) {
+      console.error('检测代理失败', error);
+      setCheckResults(prev => ({
+        ...prev, 
+        [endpoint]: {status: '检测错误', delay: -1}
+      }));
+    } finally {
+      setCheckingEndpoint("");
+    }
+  };
+
+  // 批量检测所有IPv6代理
+  const checkAllIpv6Proxies = async () => {
+    const ipv6Endpoints = proxyLinks.filter(link => link.endpoint.includes(':'));
+    if (ipv6Endpoints.length === 0) {
+      alert('没有发现IPv6代理端点');
+      return;
+    }
+    
+    setIsLoading(true);
+    
+    try {
+      // 为了UI响应更及时，我们每次只检测几个端点
+      const batchSize = 3;
+      for (let i = 0; i < ipv6Endpoints.length; i += batchSize) {
+        const batch = ipv6Endpoints.slice(i, i + batchSize);
+        await Promise.all(batch.map(item => checkEndpoint(item.endpoint)));
+      }
+      
+      const failedCount = Object.values(checkResults)
+        .filter(result => result && result.status !== '正常')
+        .length;
+      
+      if (failedCount > 0) {
+        alert(`检测完成，有${failedCount}个端点连接失败或超时`);
+      } else {
+        alert('所有IPv6端点检测正常！');
+      }
+      
+    } catch (error) {
+      console.error('批量检测IPv6代理失败', error);
+      alert('批量检测失败');
+    } finally {
+      setIsLoading(false);
     }
   };
 
@@ -292,6 +650,44 @@ export default function Home() {
                 />
               </div>
             )}
+
+            <div className="border-t border-gray-200 dark:border-gray-700 my-4 pt-4">
+              <h3 className="text-lg font-medium mb-2">IPv6 出站配置</h3>
+              <p className="text-xs text-gray-500 mb-3">使用IPv6前缀为每个代理生成独立IPv6地址</p>
+              
+              <div>
+                <label className="block text-sm font-medium mb-1">IPv6 前缀</label>
+                <input 
+                  type="text" 
+                  value={ipv6Prefix}
+                  onChange={(e) => setIpv6Prefix(e.target.value)}
+                  placeholder="例如：2001:475:35:3f4::/64"
+                  className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                />
+              </div>
+              
+              <div className="mt-3">
+                <label className="block text-sm font-medium mb-1">生成数量</label>
+                <input 
+                  type="number" 
+                  value={ipv6Count}
+                  onChange={(e) => setIpv6Count(Number(e.target.value))}
+                  min="1" 
+                  max="100"
+                  className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                />
+              </div>
+              
+              <div className="mt-3">
+                <label className="block text-sm font-medium mb-1">网卡名称</label>
+                <input 
+                  type="text" 
+                  value={networkInterface}
+                  onChange={(e) => setNetworkInterface(e.target.value)}
+                  className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                />
+              </div>
+            </div>
             
             <button
               type="button"
@@ -306,6 +702,13 @@ export default function Home() {
         
         <section className="p-6 bg-white dark:bg-gray-800 rounded-lg shadow-sm">
           <h2 className="text-2xl font-bold mb-4">IPv6 管理</h2>
+          <div className="mb-4 p-4 bg-blue-50 dark:bg-blue-900/20 rounded-md">
+            <h3 className="text-lg font-medium mb-2">IPv6伪装说明</h3>
+            <p className="text-sm mb-2">1. 您可以在此页面生成多个IPv6地址，为每个代理端口分配独立IPv6</p>
+            <p className="text-sm mb-2">2. 在代理配置中填写相同的IPv6前缀，可让系统自动生成并应用IPv6地址</p>
+            <p className="text-sm mb-2">3. 使用IPv6可以避免端口限制，实现"无限"代理地址</p>
+            <p className="text-sm">4. 使用前请确保您的服务器支持IPv6，并且分配了IPv6前缀</p>
+          </div>
           <div className="space-y-4">
             <div>
               <label className="block text-sm font-medium mb-1">IPv6 前缀</label>
@@ -358,6 +761,15 @@ export default function Home() {
               >
                 {isLoading ? "处理中..." : "应用IPv6"}
               </button>
+
+              <button
+                type="button"
+                onClick={handleOneClickIPv6}
+                disabled={isLoading}
+                className="rounded-full bg-purple-600 text-white px-4 py-2 font-medium hover:bg-purple-700 transition-colors disabled:bg-purple-400"
+              >
+                {isLoading ? "处理中..." : "一键生成并应用"}
+              </button>
             </div>
             
             <div className="mt-4">
@@ -374,32 +786,79 @@ export default function Home() {
         
         {/* 新增: 代理链接部分 */}
         <section className="p-6 bg-white dark:bg-gray-800 rounded-lg shadow-sm md:col-span-2">
-          <h2 className="text-2xl font-bold mb-4">代理链接</h2>
+          <h2 className="text-2xl font-bold mb-4 flex justify-between items-center">
+            <span>代理链接</span>
+            <button
+              onClick={checkAllIpv6Proxies}
+              disabled={isLoading || proxyLinks.filter(link => link.endpoint.includes(':')).length === 0}
+              className="text-sm px-3 py-1 rounded-full bg-blue-600 text-white hover:bg-blue-700 transition-colors disabled:bg-blue-400"
+            >
+              测试所有IPv6
+            </button>
+          </h2>
           <div className="space-y-4">
             {proxyLinks.length > 0 ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {proxyLinks.map((item, index) => (
-                  <div 
-                    key={index} 
-                    className="p-4 border border-gray-200 dark:border-gray-700 rounded-md flex justify-between items-center"
-                  >
-                    <div className="overflow-hidden">
-                      <p className="font-medium">{item.endpoint}</p>
-                      <p className="text-xs text-gray-500 truncate w-full">{item.link}</p>
-                    </div>
-                    <button
-                      onClick={() => copyToClipboard(item.link, item.endpoint)}
-                      className={`ml-2 px-3 py-1.5 rounded-md ${
-                        copiedLink === item.endpoint 
-                          ? "bg-green-500 text-white" 
-                          : "bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600"
-                      }`}
+              <>
+                <div className="mb-4 p-4 bg-blue-50 dark:bg-blue-900/20 rounded-md">
+                  <h3 className="text-lg font-medium mb-2">使用说明</h3>
+                  <p className="text-sm mb-2">1. 复制下方链接，导入到支持的客户端软件中</p>
+                  <p className="text-sm mb-2">2. 确保您的设备可以访问到当前服务器的IP地址</p>
+                  <p className="text-sm">3. 如果在远程设备使用，请确保服务器的防火墙已开放相应端口</p>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {proxyLinks.map((item, index) => (
+                    <div 
+                      key={index} 
+                      className="p-4 border border-gray-200 dark:border-gray-700 rounded-md flex justify-between items-center"
                     >
-                      {copiedLink === item.endpoint ? "已复制" : "复制"}
-                    </button>
-                  </div>
-                ))}
-              </div>
+                      <div className="overflow-hidden">
+                        <p className="font-medium">{item.endpoint}</p>
+                        <p className="text-xs text-gray-500 truncate w-full">{item.link}</p>
+                      </div>
+                      <div className="flex space-x-1">
+                        <button
+                          onClick={() => checkEndpoint(item.endpoint)}
+                          disabled={checkingEndpoint === item.endpoint}
+                          className={`px-3 py-1.5 rounded-md ${
+                            checkingEndpoint === item.endpoint
+                              ? "bg-yellow-500 text-white"
+                              : (() => {
+                                  const result = checkResults[item.endpoint];
+                                  if (!result) return "bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700";
+                                  return result.status === '正常'
+                                    ? "bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300"
+                                    : result.status === '超时'
+                                      ? "bg-orange-100 text-orange-800 dark:bg-orange-900/30 dark:text-orange-300"
+                                      : "bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300";
+                                })()
+                          }`}
+                        >
+                          {checkingEndpoint === item.endpoint 
+                            ? "检测中..." 
+                            : (() => {
+                                const result = checkResults[item.endpoint];
+                                if (!result) return "测试";
+                                return result.status === '正常' 
+                                  ? `${result.delay}ms` 
+                                  : result.status === '超时' ? "超时" : "失败";
+                              })()
+                          }
+                        </button>
+                        <button
+                          onClick={() => copyToClipboard(item.link, item.endpoint)}
+                          className={`px-3 py-1.5 rounded-md ${
+                            copiedLink === item.endpoint 
+                              ? "bg-green-500 text-white" 
+                              : "bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600"
+                          }`}
+                        >
+                          {copiedLink === item.endpoint ? "已复制" : "复制"}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
             ) : (
               <p className="text-gray-500">暂无代理链接，请先配置代理</p>
             )}
@@ -412,8 +871,57 @@ export default function Home() {
           <h2 className="text-2xl font-bold mb-4">代理状态</h2>
           <div className="space-y-4">
             <div className="flex items-center gap-2">
-              <div className={`w-3 h-3 rounded-full ${xrayStatus === "运行中" ? "bg-green-500" : "bg-red-500"}`}></div>
-              <span>Xray 状态: {xrayStatus}</span>
+              <div className={`w-3 h-3 rounded-full ${
+                xrayStatus === "运行中" ? "bg-green-500" : 
+                xrayStatus === "已停止" ? "bg-red-500" :
+                xrayStatus === "启动中" ? "bg-yellow-500" :
+                xrayStatus === "停止中" ? "bg-orange-500" : 
+                xrayStatus === "启动失败" ? "bg-pink-500" : "bg-gray-500"
+              }`}></div>
+              <span className="flex items-center">
+                Xray 状态: {xrayStatus}
+                {serviceDetails && (
+                  <button 
+                    onClick={() => setShowServiceDetails(!showServiceDetails)}
+                    className="ml-2 text-xs text-blue-500 hover:underline"
+                  >
+                    {showServiceDetails ? "隐藏详情" : "查看详情"}
+                  </button>
+                )}
+              </span>
+              <div className="ml-auto flex gap-2">
+                <button
+                  onClick={() => handleXrayControl(xrayStatus === "运行中" ? "stop" : "start")}
+                  disabled={isLoading || xrayStatus === "启动中" || xrayStatus === "停止中"}
+                  className={`px-3 py-1 rounded-md text-white ${
+                    xrayStatus === "运行中" 
+                      ? "bg-red-500 hover:bg-red-600" 
+                      : xrayStatus === "已停止"
+                        ? "bg-green-500 hover:bg-green-600"
+                        : "bg-gray-400"
+                  } disabled:opacity-50`}
+                >
+                  {isLoading ? "处理中..." : 
+                   xrayStatus === "运行中" ? "停止服务" : 
+                   xrayStatus === "已停止" ? "启动服务" :
+                   xrayStatus === "启动中" ? "启动中..." :
+                   xrayStatus === "停止中" ? "停止中..." : "加载中..."}
+                </button>
+                <button
+                  onClick={() => handleXrayControl("restart")}
+                  disabled={isLoading || xrayStatus === "启动中" || xrayStatus === "停止中" || xrayStatus === "已停止"}
+                  className="px-3 py-1 rounded-md text-white bg-blue-500 hover:bg-blue-600 disabled:opacity-50"
+                >
+                  重启
+                </button>
+                <button
+                  onClick={handleResetAndReapplyConfig}
+                  disabled={isLoading}
+                  className="px-3 py-1 rounded-md text-white bg-purple-500 hover:bg-purple-600 disabled:opacity-50"
+                >
+                  重置配置
+                </button>
+              </div>
             </div>
             
             <div>
@@ -422,6 +930,15 @@ export default function Home() {
                 <pre className="whitespace-pre-wrap">{configInfo}</pre>
               </div>
             </div>
+            
+            {showServiceDetails && (
+              <div>
+                <h3 className="text-xl font-semibold mb-2">服务详细信息</h3>
+                <div className="bg-gray-100 dark:bg-gray-900 p-4 rounded-md max-h-96 overflow-auto">
+                  <pre className="whitespace-pre-wrap text-xs">{serviceDetails}</pre>
+                </div>
+              </div>
+            )}
             
             <div>
               <h3 className="text-xl font-semibold mb-2">已配置的IPv6地址</h3>

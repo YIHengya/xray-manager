@@ -34,8 +34,17 @@ async function checkSocksProxy(host: string, port: number, username?: string, pa
   const startTime = Date.now();
   
   try {
+    // 处理IPv6地址格式
+    const cleanHost = host.replace(/[\[\]]/g, '');
+    
+    // 对IPv6地址使用方括号
+    const formattedHost = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost;
+    
     // 使用curl通过SOCKS5代理访问测试网站
-    const testCmd = `curl -s -o /dev/null -w "%{time_total}" --connect-timeout 10 -x socks5://${username}:${password}@${host}:${port} https://www.google.com`;
+    const testCmd = `curl -s -o /dev/null -w "%{time_total}" --connect-timeout 5 -x socks5://${username}:${password}@${formattedHost}:${port} https://www.google.com`;
+    
+    console.log(`执行测试命令: ${testCmd}`);
+    
     const { stdout, stderr } = await execPromise(testCmd);
     
     // 计算延迟
@@ -45,9 +54,10 @@ async function checkSocksProxy(host: string, port: number, username?: string, pa
       status: 'success'
     };
   } catch (error) {
+    console.log(`SOCKS测试失败 ${host}:${port}: ${error}`);
     return {
       delay: -1,
-      status: 'failed'
+      status: 'timeout'
     };
   }
 }
@@ -59,9 +69,12 @@ async function checkVmessProxy(host: string, port: number, uuid?: string, wsPath
     // 实际应用中可以使用v2ray/xray命令行工具进行测试
     const startTime = Date.now();
     
+    // 处理IPv6地址格式
+    const cleanHost = host.replace(/[\[\]]/g, '');
+    
     return new Promise((resolve) => {
       const socket = net.connect({
-        host: host,
+        host: cleanHost,
         port: port,
         timeout: 5000
       });
@@ -74,7 +87,8 @@ async function checkVmessProxy(host: string, port: number, uuid?: string, wsPath
         });
       });
       
-      socket.on('error', () => {
+      socket.on('error', (err) => {
+        console.log(`连接错误 ${cleanHost}:${port}: ${err.message}`);
         resolve({
           delay: -1,
           status: 'failed'
@@ -83,16 +97,18 @@ async function checkVmessProxy(host: string, port: number, uuid?: string, wsPath
       
       socket.on('timeout', () => {
         socket.destroy();
+        console.log(`连接超时 ${cleanHost}:${port}`);
         resolve({
           delay: -1,
-          status: 'failed'
+          status: 'timeout'
         });
       });
     });
   } catch (error) {
+    console.error(`检测代理异常: ${error}`);
     return {
       delay: -1,
-      status: 'failed'
+      status: 'error'
     };
   }
 }
