@@ -6,13 +6,16 @@ import { useState, FormEvent, useEffect } from "react";
 export default function Home() {
   const [proxyType, setProxyType] = useState("socks");
   const [startPort, setStartPort] = useState(20000);
+  const [portCount, setPortCount] = useState(5); // 新增：端口数量设置
   const [socksUsername, setSocksUsername] = useState("userb");
   const [socksPassword, setSocksPassword] = useState("passwordb");
   const [uuid, setUuid] = useState("");
   const [wsPath, setWsPath] = useState("/ws");
   const [ipv6Prefix, setIpv6Prefix] = useState("");
   const [ipv6Count, setIpv6Count] = useState(5);
-  const [networkInterface, setNetworkInterface] = useState("eth0");
+  const [networkInterface, setNetworkInterface] = useState("");
+  const [availableInterfaces, setAvailableInterfaces] = useState<string[]>([]);
+  const [ipv6Prefixes, setIpv6Prefixes] = useState<string[]>([]);
   const [ipv6Commands, setIpv6Commands] = useState("");
   const [xrayStatus, setXrayStatus] = useState("未知");
   const [serviceDetails, setServiceDetails] = useState("");
@@ -31,6 +34,7 @@ export default function Home() {
     fetchXrayStatus();
     fetchConfigInfo();
     fetchIpv6List();
+    fetchSystemInfo(); // 新增：获取系统网络信息
 
     // 设置定时器定期刷新状态
     const statusTimer = setInterval(fetchXrayStatus, statusRefreshInterval);
@@ -128,7 +132,7 @@ export default function Home() {
           : { uuid: uuid || undefined, wsPath }),
         // 添加IPv6参数
         ipv6Prefix: ipv6Prefix || undefined,
-        ipv6Count: ipv6Count || undefined,
+        ipv6Count: portCount || undefined, // 使用portCount替代ipv6Count
         networkInterface: networkInterface || undefined
       };
       
@@ -159,9 +163,19 @@ export default function Home() {
               if (ipv6Data.failedCount) {
                 console.log(`有${ipv6Data.failedCount}个IPv6地址应用失败`);
               }
+              
+              // 应用后验证IPv6地址是否成功设置
+              await fetchIpv6List();
+              // 重启服务以确保Xray使用新的IPv6地址
+              await fetch("/api/xray/status", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action: "restart" })
+              });
             }
           } catch (ipv6Error) {
             console.error("应用IPv6地址失败", ipv6Error);
+            alert(`应用IPv6地址失败: ${ipv6Error instanceof Error ? ipv6Error.message : '未知错误'}`);
           }
         }
         
@@ -217,6 +231,38 @@ export default function Home() {
     }
   };
 
+  // 新增: 获取系统网络信息
+  const fetchSystemInfo = async () => {
+    try {
+      const response = await fetch("/api/network/info");
+      if (response.ok) {
+        const data = await response.json();
+        
+        // 设置可用网络接口列表
+        if (data.networkInterfaces && Array.isArray(data.networkInterfaces)) {
+          setAvailableInterfaces(data.networkInterfaces);
+        }
+        
+        // 设置默认网络接口
+        if (data.defaultInterface && !networkInterface) {
+          setNetworkInterface(data.defaultInterface);
+        }
+        
+        // 设置IPv6前缀列表
+        if (data.ipv6Prefixes && Array.isArray(data.ipv6Prefixes)) {
+          setIpv6Prefixes(data.ipv6Prefixes);
+          
+          // 如果有可用的IPv6前缀并且当前未设置前缀，则使用第一个
+          if (data.ipv6Prefixes.length > 0 && !ipv6Prefix) {
+            setIpv6Prefix(data.ipv6Prefixes[0]);
+          }
+        }
+      }
+    } catch (error) {
+      console.error("获取系统网络信息失败", error);
+    }
+  };
+
   const handleProxyTypeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setProxyType(e.target.value);
   };
@@ -232,7 +278,7 @@ export default function Home() {
           : { uuid: uuid || undefined, wsPath }),
         // 添加IPv6参数
         ipv6Prefix: ipv6Prefix || undefined,
-        ipv6Count: ipv6Count || undefined,
+        ipv6Count: portCount || undefined, // 使用portCount替代ipv6Count
         networkInterface: networkInterface || undefined
       };
       
@@ -264,6 +310,16 @@ export default function Home() {
             } else {
               alert("配置和IPv6地址应用成功");
             }
+            
+            // 验证IPv6地址是否成功设置并获取列表
+            await fetchIpv6List();
+            
+            // 确保Xray使用新的IPv6地址，重启服务
+            await fetch("/api/xray/status", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "restart" })
+            });
           } else {
             const error = await ipv6Response.json();
             alert(`配置应用成功，但IPv6地址应用失败: ${error.message}`);
@@ -305,7 +361,7 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           prefix: ipv6Prefix,
-          count: ipv6Count,
+          count: portCount, // 使用portCount替代ipv6Count
           interface: networkInterface
         })
       });
@@ -350,7 +406,7 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           prefix: ipv6Prefix,
-          count: ipv6Count,
+          count: portCount, // 使用portCount替代ipv6Count
           interface: networkInterface
         })
       });
@@ -610,6 +666,19 @@ export default function Home() {
               />
             </div>
             
+            <div>
+              <label className="block text-sm font-medium mb-1">端口数量</label>
+              <input 
+                type="number" 
+                value={portCount}
+                min="1"
+                max="100"
+                onChange={(e) => setPortCount(Number(e.target.value))}
+                className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+              />
+              <p className="mt-1 text-xs text-gray-500">设置需要配置的端口数量，每个端口将分配一个独立IPv6地址</p>
+            </div>
+            
             {proxyType === "socks" && (
               <div className="socks-config">
                 <label className="block text-sm font-medium mb-1">SOCKS 账号</label>
@@ -657,35 +726,76 @@ export default function Home() {
               
               <div>
                 <label className="block text-sm font-medium mb-1">IPv6 前缀</label>
-                <input 
-                  type="text" 
-                  value={ipv6Prefix}
-                  onChange={(e) => setIpv6Prefix(e.target.value)}
-                  placeholder="例如：2001:475:35:3f4::/64"
-                  className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
-                />
+                <div className="flex gap-2">
+                  {ipv6Prefixes.length > 0 ? (
+                    <select
+                      value={ipv6Prefix}
+                      onChange={(e) => setIpv6Prefix(e.target.value)}
+                      className="flex-1 rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                    >
+                      <option value="">请选择IPv6前缀</option>
+                      {ipv6Prefixes.map((prefix, index) => (
+                        <option key={index} value={prefix}>{prefix}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={ipv6Prefix}
+                      onChange={(e) => setIpv6Prefix(e.target.value)}
+                      placeholder="例如：2001:db8::/64"
+                      className="flex-1 rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                    />
+                  )}
+                  <button
+                    type="button"
+                    onClick={fetchSystemInfo}
+                    className="px-3 py-2 bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 rounded-md"
+                    title="刷新系统信息"
+                  >
+                    刷新
+                  </button>
+                </div>
               </div>
               
               <div className="mt-3">
                 <label className="block text-sm font-medium mb-1">生成数量</label>
                 <input 
                   type="number" 
-                  value={ipv6Count}
-                  onChange={(e) => setIpv6Count(Number(e.target.value))}
+                  value={portCount}
+                  onChange={(e) => {
+                    const newValue = Number(e.target.value);
+                    setPortCount(newValue);
+                    setIpv6Count(newValue); // 同步两个数量值
+                  }}
                   min="1" 
                   max="100"
                   className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
                 />
+                <p className="mt-1 text-xs text-gray-500">此数值应与上方端口数量一致，确保每个端口有独立IPv6</p>
               </div>
               
               <div className="mt-3">
                 <label className="block text-sm font-medium mb-1">网卡名称</label>
-                <input 
-                  type="text" 
+                <select
                   value={networkInterface}
                   onChange={(e) => setNetworkInterface(e.target.value)}
                   className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
-                />
+                >
+                  <option value="">请选择网络接口</option>
+                  {availableInterfaces.map((iface, index) => (
+                    <option key={index} value={iface}>{iface}</option>
+                  ))}
+                </select>
+                {availableInterfaces.length === 0 && (
+                  <input
+                    type="text"
+                    value={networkInterface}
+                    onChange={(e) => setNetworkInterface(e.target.value)}
+                    placeholder="例如：ens3"
+                    className="mt-2 w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                  />
+                )}
               </div>
             </div>
             
@@ -712,21 +822,48 @@ export default function Home() {
           <div className="space-y-4">
             <div>
               <label className="block text-sm font-medium mb-1">IPv6 前缀</label>
-              <input 
-                type="text" 
-                value={ipv6Prefix}
-                onChange={(e) => setIpv6Prefix(e.target.value)}
-                placeholder="例如：2001:475:35:3f4::/64"
-                className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
-              />
+              <div className="flex gap-2">
+                {ipv6Prefixes.length > 0 ? (
+                  <select
+                    value={ipv6Prefix}
+                    onChange={(e) => setIpv6Prefix(e.target.value)}
+                    className="flex-1 rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                  >
+                    <option value="">请选择IPv6前缀</option>
+                    {ipv6Prefixes.map((prefix, index) => (
+                      <option key={index} value={prefix}>{prefix}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={ipv6Prefix}
+                    onChange={(e) => setIpv6Prefix(e.target.value)}
+                    placeholder="例如：2001:db8::/64"
+                    className="flex-1 rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                  />
+                )}
+                <button
+                  type="button"
+                  onClick={fetchSystemInfo}
+                  className="px-3 py-2 bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 rounded-md"
+                  title="刷新系统信息"
+                >
+                  刷新
+                </button>
+              </div>
             </div>
             
             <div>
               <label className="block text-sm font-medium mb-1">生成数量</label>
               <input 
                 type="number" 
-                value={ipv6Count}
-                onChange={(e) => setIpv6Count(Number(e.target.value))}
+                value={portCount}
+                onChange={(e) => {
+                  const newValue = Number(e.target.value);
+                  setPortCount(newValue);
+                  setIpv6Count(newValue); // 同步两个数量值
+                }}
                 min="1" 
                 max="100"
                 className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
@@ -735,12 +872,25 @@ export default function Home() {
             
             <div>
               <label className="block text-sm font-medium mb-1">网卡名称</label>
-              <input 
-                type="text" 
+              <select
                 value={networkInterface}
                 onChange={(e) => setNetworkInterface(e.target.value)}
                 className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
-              />
+              >
+                <option value="">请选择网络接口</option>
+                {availableInterfaces.map((iface, index) => (
+                  <option key={index} value={iface}>{iface}</option>
+                ))}
+              </select>
+              {availableInterfaces.length === 0 && (
+                <input
+                  type="text"
+                  value={networkInterface}
+                  onChange={(e) => setNetworkInterface(e.target.value)}
+                  placeholder="例如：ens3"
+                  className="mt-2 w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
+                />
+              )}
             </div>
             
             <div className="flex gap-2">

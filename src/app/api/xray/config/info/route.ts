@@ -26,15 +26,26 @@ export async function GET() {
 IP地址: ${config.ipAddresses.join(', ')}
 `;
       
-      // 添加SOCKS链接 - 使用第一个IP(外网IP)和多个端口
-      const mainIP = config.ipAddresses[0];  // 使用第一个IP作为主IP
+      // 查找公网IPv4地址，用于所有的链接
+      const isPrivateV4 = (ip: string): boolean => /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|127\.)/.test(ip);
+      const ipv4Addresses = config.ipAddresses.filter((ip: string) => !ip.includes(':'));
+      // 找出第一个公网IPv4，如果没有，则使用第一个IPv4，如果还是没有，则使用第一个IP（不管是什么类型）
+      const mainIPv4 = ipv4Addresses.find((ip: string) => !isPrivateV4(ip)) || 
+                      ipv4Addresses[0] || 
+                      config.ipAddresses[0];
+      
+      // 添加SOCKS链接 - 使用公网IPv4和不同端口
       const auth = Buffer.from(`${config.socksUsername}:${config.socksPassword}`).toString('base64');
       
       formattedInfo += '\n---- SOCKS链接 ----\n';
       for (let i = 0; i < config.ipAddresses.length; i++) {
         const port = config.startPort + i;
-        const socksLink = `socks://${auth}@${mainIP}:${port}#xray_socks`;
-        formattedInfo += `${mainIP}:${port}: ${socksLink}\n`;
+        const currentIp = config.ipAddresses[i];
+        // 为显示目的格式化绑定IP
+        const formattedBindIp = currentIp.includes(':') ? `[${currentIp}]` : currentIp;
+        // 所有链接都使用公网IPv4
+        const socksLink = `socks://${auth}@${mainIPv4}:${port}#xray_socks`;
+        formattedInfo += `${formattedBindIp}:${port}: ${socksLink}\n`;
       }
     } else if (config.type === 'vmess') {
       formattedInfo = `
@@ -45,18 +56,26 @@ WebSocket路径: ${config.wsPath}
 IP地址: ${config.ipAddresses.join(', ')}
 `;
       
-      // 添加VMess链接 - 也使用第一个IP作为主IP
-      const mainIP = config.ipAddresses[0];  // 使用第一个IP作为主IP
+      // 查找公网IPv4地址，用于所有的链接
+      const isPrivateV4 = (ip: string): boolean => /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|127\.)/.test(ip);
+      const ipv4Addresses = config.ipAddresses.filter((ip: string) => !ip.includes(':'));
+      // 找出第一个公网IPv4，如果没有，则使用第一个IPv4，如果还是没有，则使用第一个IP（不管是什么类型）
+      const mainIPv4 = ipv4Addresses.find((ip: string) => !isPrivateV4(ip)) || 
+                      ipv4Addresses[0] || 
+                      config.ipAddresses[0];
       
       formattedInfo += '\n---- VMess链接 ----\n';
       for (let i = 0; i < config.ipAddresses.length; i++) {
         const port = config.startPort + i;
+        const currentIp = config.ipAddresses[i];
+        // 为显示目的格式化绑定IP
+        const formattedBindIp = currentIp.includes(':') ? `[${currentIp}]` : currentIp;
         
-        // 构建VMess链接对象
+        // 构建VMess链接对象，使用公网IPv4
         const vmessObj = {
           v: '2',
-          ps: `XrayManager-${mainIP}:${port}`,
-          add: mainIP,
+          ps: `XrayManager-${port}`,
+          add: mainIPv4,
           port: port,
           id: config.uuid,
           aid: '0',
@@ -69,30 +88,43 @@ IP地址: ${config.ipAddresses.join(', ')}
         
         // 转为Base64格式的VMess链接
         const vmessLink = 'vmess://' + Buffer.from(JSON.stringify(vmessObj)).toString('base64');
-        formattedInfo += `${mainIP}:${port}: ${vmessLink}\n`;
+        formattedInfo += `${formattedBindIp}:${port}: ${vmessLink}\n`;
       }
     }
     
     // 生成链接数组
     const links = [];
-    const mainIP = config.ipAddresses[0];  // 使用第一个IP作为主IP
+    
+    // 查找公网IPv4地址，用于所有的链接
+    const isPrivateV4 = (ip: string): boolean => /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|127\.)/.test(ip);
+    const ipv4Addresses = config.ipAddresses.filter((ip: string) => !ip.includes(':'));
+    // 找出第一个公网IPv4，如果没有，则使用第一个IPv4，如果还是没有，则使用第一个IP（不管是什么类型）
+    const mainIPv4 = ipv4Addresses.find((ip: string) => !isPrivateV4(ip)) || 
+                    ipv4Addresses[0] || 
+                    config.ipAddresses[0];
     
     if (config.type === 'socks') {
       const auth = Buffer.from(`${config.socksUsername}:${config.socksPassword}`).toString('base64');
       for (let i = 0; i < config.ipAddresses.length; i++) {
         const port = config.startPort + i;
+        const currentIp = config.ipAddresses[i];
+        // 为显示目的格式化绑定IP
+        const formattedBindIp = currentIp.includes(':') ? `[${currentIp}]` : currentIp;
         links.push({
-          endpoint: `${mainIP}:${port}`,
-          link: `socks://${auth}@${mainIP}:${port}#xray_socks`
+          endpoint: `${formattedBindIp}:${port}`,
+          link: `socks://${auth}@${mainIPv4}:${port}#xray_socks`
         });
       }
     } else if (config.type === 'vmess') {
       for (let i = 0; i < config.ipAddresses.length; i++) {
         const port = config.startPort + i;
+        const currentIp = config.ipAddresses[i];
+        // 为显示目的格式化绑定IP
+        const formattedBindIp = currentIp.includes(':') ? `[${currentIp}]` : currentIp;
         const vmessObj = {
           v: '2',
-          ps: `XrayManager-${mainIP}:${port}`,
-          add: mainIP,
+          ps: `XrayManager-${port}`,
+          add: mainIPv4,
           port: port,
           id: config.uuid,
           aid: '0',
@@ -103,7 +135,7 @@ IP地址: ${config.ipAddresses.join(', ')}
           tls: ''
         };
         links.push({
-          endpoint: `${mainIP}:${port}`,
+          endpoint: `${formattedBindIp}:${port}`,
           link: 'vmess://' + Buffer.from(JSON.stringify(vmessObj)).toString('base64')
         });
       }

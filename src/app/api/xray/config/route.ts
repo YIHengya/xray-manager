@@ -98,34 +98,85 @@ export async function POST(request: Request) {
         );
       }
     }
+
+    // 读取已有的配置（用于复用 IPv6 参数）
+    let existingConfig: any = null;
+    try {
+      const existing = await fs.readFile('/etc/xrayL/config.json', 'utf-8');
+      existingConfig = JSON.parse(existing);
+    } catch (_) {
+      existingConfig = null;
+    }
+    
+    // 计算有效的 IPv6 配置（允许复用已有配置或设置合理默认）
+    const effectiveIpv6Prefix: string | undefined = ipv6Prefix || existingConfig?.ipv6Prefix;
+    const effectiveNetworkInterface: string | undefined = networkInterface || existingConfig?.networkInterface;
+    let effectiveIpv6Count: number | undefined = (ipv6Count !== undefined && ipv6Count !== null)
+      ? Number(ipv6Count)
+      : (existingConfig?.ipv6Count !== undefined ? Number(existingConfig.ipv6Count) : undefined);
+
+    // 当只提供了前缀和网卡但未提供数量时，给一个默认数量（优先复用历史，否则 5）
+    if (effectiveIpv6Prefix && effectiveNetworkInterface && (effectiveIpv6Count === undefined || isNaN(effectiveIpv6Count))) {
+      effectiveIpv6Count = 5;
+    }
     
     // 获取基本IP地址
     const { stdout: ipOutput } = await execPromise('hostname -I');
     let ipAddresses = ipOutput.trim().split(' ').filter(Boolean);
+
+    // 区分公网和内网IPv4
+    const isPrivateV4 = (ip: string) => /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|127\.)/.test(ip);
+    const ipv4Addresses = ipAddresses.filter(ip => !ip.includes(':'));
+    const publicIPv4 = ipv4Addresses.find(ip => !isPrivateV4(ip));
+    const privateIPv4s = ipv4Addresses.filter(isPrivateV4);
     
-    // 如果提供了IPv6前缀，生成IPv6地址
+    // 准备最终使用的地址列表
+    let finalAddresses: string[] = [];
+    
+    // 如果有效IPv6参数齐全，则生成IPv6地址并设置地址列表
     let ipv6Addresses: string[] = [];
     let ipv6Commands: string[] = [];
     
-    if (ipv6Prefix && networkInterface && ipv6Count) {
-      // 确保数值范围合理
-      const count = Math.min(Math.max(1, Number(ipv6Count)), 100);
-      ipv6Addresses = generateRandomIPv6(ipv6Prefix, count);
+    if (effectiveIpv6Prefix && effectiveNetworkInterface && effectiveIpv6Count) {
+      // 生成请求的IPv6数量
+      const desiredTotal = Math.min(Math.max(1, Number(effectiveIpv6Count)), 100);
+      
+      // 生成IPv6地址
+      ipv6Addresses = generateRandomIPv6(effectiveIpv6Prefix, desiredTotal);
       
       // 提取前缀长度
       let prefixLength = '/64'; // 默认前缀长度
-      if (ipv6Prefix.includes('/')) {
-        prefixLength = `/${ipv6Prefix.split('/')[1]}`;
+      if (effectiveIpv6Prefix.includes('/')) {
+        prefixLength = `/${effectiveIpv6Prefix.split('/')[1]}`;
       }
       
       // 生成IPv6配置命令
       ipv6Commands = ipv6Addresses.map(addr => 
-        `sudo ip addr add ${addr}${prefixLength} dev ${networkInterface}`
+        `sudo ip addr add ${addr}${prefixLength} dev ${effectiveNetworkInterface}`
       );
       
-      // 使用生成的IPv6地址作为主要地址列表
-      // 仅使用IPv6地址，不再混合IPv4和IPv6
-      ipAddresses = [...ipv6Addresses];
+      // 构建最终地址列表：优先使用公网IPv4（如果有），然后使用IPv6地址
+      if (publicIPv4) {
+        finalAddresses = [publicIPv4, ...ipv6Addresses];
+      } else {
+        // 如果没有公网IPv4，则仅使用IPv6地址
+        finalAddresses = [...ipv6Addresses];
+      }
+    } else {
+      // 如果没有IPv6配置，则优先使用公网IPv4，然后是私网IPv4
+      if (publicIPv4) {
+        finalAddresses = [publicIPv4, ...privateIPv4s];
+      } else {
+        finalAddresses = [...privateIPv4s];
+      }
+    }
+    
+    // 确保至少有一个IP地址
+    if (finalAddresses.length === 0) {
+      return NextResponse.json(
+        { message: '无法检测到可用的IP地址' },
+        { status: 400 }
+      );
     }
     
     // 生成配置内容
@@ -137,8 +188,8 @@ export async function POST(request: Request) {
     configContent += `[log]\n`;
     configContent += `loglevel = "warning"\n\n`;
     
-    for (let i = 0; i < ipAddresses.length; i++) {
-      const currentIp = ipAddresses[i];
+    for (let i = 0; i < finalAddresses.length; i++) {
+      const currentIp = finalAddresses[i];
       const isIpv6 = currentIp.includes(':');
       const currentPort = port + i;
       
@@ -147,17 +198,14 @@ export async function POST(request: Request) {
       configContent += `protocol = "${type}"\n`;
       configContent += `tag = "tag_${i + 1}"\n`;
       
-      // 添加监听地址
-      if (isIpv6) {
-        configContent += `listen = "${currentIp}"\n`; // 明确绑定到IPv6地址
-      }
+      // 添加监听地址 - 对所有地址(IPv4和IPv6)都明确指定监听地址
+      configContent += `listen = "${currentIp}"\n`; // 明确绑定到当前IP地址
       
       configContent += `[inbounds.settings]\n`;
       
       if (type === 'socks') {
         configContent += `auth = "password"\n`;
         configContent += `udp = true\n`;
-        // 移除 ip = "${currentIp}" 行，因为已经使用listen属性指定了
         configContent += `[[inbounds.settings.accounts]]\n`;
         configContent += `user = "${socksUsername}"\n`;
         configContent += `pass = "${socksPassword}"\n`;
@@ -171,10 +219,8 @@ export async function POST(request: Request) {
       }
       
       configContent += `[[outbounds]]\n`;
-      // 确保IPv6地址设置sendThrough
-      if (isIpv6) {
-        configContent += `sendThrough = "${currentIp}"\n`;
-      }
+      // 确保所有出站流量都通过对应IP
+      configContent += `sendThrough = "${currentIp}"\n`;
       configContent += `protocol = "freedom"\n`;
       configContent += `tag = "tag_${i + 1}"\n\n`;
       
@@ -212,20 +258,98 @@ export async function POST(request: Request) {
       await fs.writeFile('/etc/xrayL/ipv6_commands.txt', ipv6Commands.join('\n'));
     }
     
-    // 重启服务
-    await execPromise('systemctl restart xrayL.service');
+    // 应用配置前检查IPv6地址是否已经应用（查找是否存在于网络接口上）
+    if (ipv6Addresses.length > 0) {
+      try {
+        const { stdout: ipv6Check } = await execPromise("ip -6 addr | grep -F 'inet6'");
+        const existingIPv6Addresses = ipv6Check.trim().split('\n');
+        
+        // 检查是否有IPv6地址尚未应用
+        const missingAddresses = ipv6Addresses.filter(addr => {
+          // 从addr中提取基本IPv6地址（去除前缀长度）
+          const baseAddr = addr.includes('/') ? addr.split('/')[0] : addr;
+          return !existingIPv6Addresses.some(existingAddr => existingAddr.includes(baseAddr));
+        });
+        
+        if (missingAddresses.length > 0) {
+          console.log(`发现${missingAddresses.length}个IPv6地址尚未应用，自动应用中...`);
+          
+          // 优先使用网络API应用地址
+          const apiUrl = new URL('/api/network/ipv6', 'http://localhost');
+          const body = {
+            commands: ipv6Commands
+          };
+          
+          try {
+            const apiResponse = await fetch(apiUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body)
+            });
+            
+            if (!apiResponse.ok) {
+              throw new Error('API调用失败');
+            }
+          } catch (apiError) {
+            // API调用失败，尝试直接执行命令
+            console.error('通过API应用IPv6地址失败，尝试直接执行命令', apiError);
+            for (const cmd of ipv6Commands) {
+              try {
+                await execPromise(cmd);
+              } catch (cmdError) {
+                console.error(`执行命令失败: ${cmd}`, cmdError);
+              }
+            }
+          }
+        }
+      } catch (error) {
+        console.error('检查IPv6地址时出错:', error);
+      }
+    }
     
-    // 保存配置信息
-    const configInfo = {
+    // 重启服务
+    try {
+      await execPromise('systemctl restart xrayL.service');
+      
+      // 等待服务完全启动（最多等待5秒）
+      let serviceReady = false;
+      const startTime = Date.now();
+      while (!serviceReady && (Date.now() - startTime) < 5000) {
+        try {
+          const { stdout } = await execPromise('systemctl is-active xrayL.service');
+          if (stdout.trim() === 'active') {
+            serviceReady = true;
+          } else {
+            // 等待200ms再检查
+            await new Promise(resolve => setTimeout(resolve, 200));
+          }
+        } catch (e) {
+          // 等待200ms再检查
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+      }
+    } catch (error) {
+      console.error('重启Xray服务失败:', error);
+      throw new Error('重启Xray服务失败');
+    }
+    
+    // 保存配置信息（持久化 IPv6 参数，便于默认复用）
+    const configInfo: any = {
       type,
       startPort: port,
-      endPort: port + ipAddresses.length - 1,
-      ipAddresses,
+      endPort: port + finalAddresses.length - 1,
+      ipAddresses: finalAddresses,
       ipv6Commands: ipv6Commands.length > 0 ? ipv6Commands : undefined,
       ...(type === 'socks' 
         ? { socksUsername, socksPassword } 
         : { uuid: finalUuid, wsPath: finalWsPath })
     };
+
+    if (effectiveIpv6Prefix && effectiveNetworkInterface && effectiveIpv6Count) {
+      configInfo.ipv6Prefix = effectiveIpv6Prefix;
+      configInfo.ipv6Count = effectiveIpv6Count;
+      configInfo.networkInterface = effectiveNetworkInterface;
+    }
     
     await fs.writeFile('/etc/xrayL/config.json', JSON.stringify(configInfo, null, 2));
     

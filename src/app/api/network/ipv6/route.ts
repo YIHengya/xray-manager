@@ -4,17 +4,25 @@ import { promisify } from 'util';
 
 const execPromise = promisify(exec);
 
-// 获取IPv6地址列表
+// 获取IPv6地址列表和网络接口列表
 export async function GET() {
   try {
-    const { stdout } = await execPromise("ip -6 addr show | grep 'inet6' | awk '{print $2}'");
-    const ipv6Addresses = stdout.trim().split('\n').filter(Boolean);
+    // 获取IPv6地址
+    const { stdout: ipv6Stdout } = await execPromise("ip -6 addr show | grep 'inet6' | awk '{print $2}'");
+    const ipv6Addresses = ipv6Stdout.trim().split('\n').filter(Boolean);
     
-    return NextResponse.json({ ipv6Addresses });
+    // 获取网络接口列表
+    const { stdout: ifaceStdout } = await execPromise("ip link show | grep -v 'lo:' | grep 'state' | awk -F': ' '{print $2}' | cut -d '@' -f1");
+    const networkInterfaces = ifaceStdout.trim().split('\n').filter(Boolean);
+    
+    return NextResponse.json({ 
+      ipv6Addresses,
+      networkInterfaces
+    });
   } catch (error) {
-    console.error('Error fetching IPv6 addresses:', error);
+    console.error('Error fetching network information:', error);
     return NextResponse.json(
-      { message: '获取IPv6地址失败', error: String(error) },
+      { message: '获取网络信息失败', error: String(error) },
       { status: 500 }
     );
   }

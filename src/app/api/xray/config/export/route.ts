@@ -1,9 +1,6 @@
 import { NextResponse } from 'next/server';
 import { readFile } from 'fs/promises';
 import { existsSync } from 'fs';
-import { parse } from 'url';
-import fs from 'fs';
-import toml from 'toml';
 
 export async function GET(request: Request) {
   try {
