@@ -33,8 +33,10 @@ export default function Home() {
   const [heLocalIPv4, setHeLocalIPv4] = useState("");
   const [heClientIPv6, setHeClientIPv6] = useState("");
   const [heServerIPv6, setHeServerIPv6] = useState("");
-  const [heStatus, setHeStatus] = useState<{enabled: boolean, ifaceUp: boolean, defaultV6?: string} | null>(null);
+  const [heStatus, setHeStatus] = useState<{enabled: boolean, ifaceUp: boolean, defaultV6?: string, currentLocalIPv4?: string, currentRemoteIPv4?: string, hasDefaultViaHe?: boolean} | null>(null);
   const [heYaml, setHeYaml] = useState("");
+  const [heMismatch, setHeMismatch] = useState<{local?: string, remote?: string} | null>(null);
+  const [heAppliedVia, setHeAppliedVia] = useState<string>("");
 
   useEffect(() => {
     // 加载初始状态
@@ -273,6 +275,11 @@ export default function Home() {
             setIpv6Prefix(data.ipv6Prefixes[0]);
           }
         }
+        
+        // 自动填充本机公网 IPv4 到 HE local 字段
+        if (data.publicIPv4 && !heLocalIPv4) {
+          setHeLocalIPv4(data.publicIPv4);
+        }
       }
     } catch (error) {
       console.error("获取系统网络信息失败", error);
@@ -386,10 +393,10 @@ export default function Home() {
         const data = await response.json();
         
         // 确保commands是数组
-        const commands = Array.isArray(data.commands) ? data.commands : [data.commands];
+        const generatedCommands = Array.isArray(data.commands) ? data.commands : [data.commands];
         
-        setIpv6Commands(commands.join('\n'));
-        alert(`已生成${commands.length}个IPv6地址，您可以点击"应用IPv6"来配置网络接口`);
+        setIpv6Commands(generatedCommands.join('\n'));
+        alert(`已生成${generatedCommands.length}个IPv6地址，您可以点击"应用IPv6"来配置网络接口`);
         
         // 显示生成的地址
         if (Array.isArray(data.addresses) && data.addresses.length > 0) {
@@ -435,26 +442,26 @@ export default function Home() {
       const genData = await genResponse.json();
       
       // 确保commands是数组
-      const commands = Array.isArray(genData.commands) ? genData.commands : [genData.commands];
+      const oneClickCommands = Array.isArray(genData.commands) ? genData.commands : [genData.commands].filter(Boolean);
       
       // 更新UI状态
-      setIpv6Commands(commands.join('\n'));
+      setIpv6Commands(oneClickCommands.join('\n'));
       
       // 立即应用生成的IPv6
       const applyResponse = await fetch("/api/network/ipv6", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          commands: commands
+          commands: oneClickCommands
         })
       });
       
       if (applyResponse.ok) {
         const responseData = await applyResponse.json();
         if (responseData.failedCount) {
-          alert(`IPv6地址部分应用成功: ${commands.length - responseData.failedCount}/${commands.length}`);
+          alert(`IPv6地址部分应用成功: ${oneClickCommands.length - responseData.failedCount}/${oneClickCommands.length}`);
         } else {
-          alert(`IPv6地址已成功生成并应用: ${commands.length}个地址`);
+          alert(`IPv6地址已成功生成并应用: ${oneClickCommands.length}个地址`);
         }
         fetchIpv6List();
       } else {
@@ -569,6 +576,7 @@ export default function Home() {
       await fetchSystemInfo();
       await fetchIpv6List();
       await fetchHeTunnelStatus();
+      if (data.appliedVia) setHeAppliedVia(data.appliedVia);
       alert('HE 隧道创建完成');
     } catch (e) {
       console.error('创建 HE 隧道失败', e);
@@ -618,17 +626,17 @@ export default function Home() {
       });
       const genData = await genRes.json();
       if (!genRes.ok) throw new Error(genData.message || '生成IPv6失败');
-      const commands = Array.isArray(genData.commands) ? genData.commands : [genData.commands].filter(Boolean);
-      if (!commands.length) throw new Error('生成的IPv6命令为空');
+      const tunnelCommands = Array.isArray(genData.commands) ? genData.commands : [genData.commands].filter(Boolean);
+      if (!tunnelCommands.length) throw new Error('生成的IPv6命令为空');
       setIpv6Prefix(tunnelPrefix);
       setNetworkInterface('he-ipv6');
-      setIpv6Commands(commands.join('\n'));
+      setIpv6Commands(tunnelCommands.join('\n'));
 
       // 应用地址
       const applyRes = await fetch('/api/network/ipv6', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ commands })
+        body: JSON.stringify({ commands: tunnelCommands })
       });
       const applyData = await applyRes.json();
       if (!applyRes.ok) throw new Error(applyData.message || '应用IPv6失败');
@@ -667,10 +675,18 @@ export default function Home() {
       const res = await fetch('/api/network/ipv6-tunnel');
       if (res.ok) {
         const data = await res.json();
-        setHeStatus({ enabled: data.enabled, ifaceUp: data.ifaceUp, defaultV6: data.defaultV6 });
+        setHeStatus({ enabled: data.enabled, ifaceUp: data.ifaceUp, defaultV6: data.defaultV6, currentLocalIPv4: data.currentLocalIPv4, currentRemoteIPv4: data.currentRemoteIPv4, hasDefaultViaHe: data.hasDefaultViaHe });
+        setHeMismatch(null);
         if (data.tunnelPrefix64) {
           if (!ipv6Prefix) setIpv6Prefix(data.tunnelPrefix64);
           if (!networkInterface) setNetworkInterface('he-ipv6');
+        }
+        // 自动识别不一致（如果 YAML/local 字段与实时内核不一致，仅前端层面提示）
+        if (heLocalIPv4 && data.currentLocalIPv4 && heLocalIPv4 !== data.currentLocalIPv4) {
+          setHeMismatch(prev => ({ ...(prev || {}), local: `当前隧道local为 ${data.currentLocalIPv4}，与目标 ${heLocalIPv4} 不一致` }));
+        }
+        if (heRemote && data.currentRemoteIPv4 && heRemote !== data.currentRemoteIPv4) {
+          setHeMismatch(prev => ({ ...(prev || {}), remote: `当前隧道remote为 ${data.currentRemoteIPv4}，与目标 ${heRemote} 不一致` }));
         }
       }
     } catch (e) {
@@ -1208,51 +1224,52 @@ export default function Home() {
                     value={heYaml}
                     onChange={(e) => setHeYaml(e.target.value)}
                   />
-                  <p className="mt-1 text-xs text-gray-500">如填写此项，将直接应用 YAML，忽略下面的字段化输入。</p>
                 </div>
-                <div>
-                  <label className="block text-sm font-medium mb-1">HE 服务器 IPv4（remote）</label>
-                  <input
-                    type="text"
-                    value={heRemote}
-                    onChange={(e) => setHeRemote(e.target.value)}
-                    placeholder="例如：216.66.86.114"
-                    className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium mb-1">本机公网 IPv4（local）</label>
-                  <input
-                    type="text"
-                    value={heLocalIPv4}
-                    onChange={(e) => setHeLocalIPv4(e.target.value)}
-                    placeholder="例如：你的服务器公网 IPv4"
-                    className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium mb-1">隧道客户端 IPv6（/64）</label>
-                  <input
-                    type="text"
-                    value={heClientIPv6}
-                    onChange={(e) => setHeClientIPv6(e.target.value)}
-                    placeholder="例如：2001:470:6c:184::2/64"
-                    className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium mb-1">隧道网关 IPv6（server）</label>
-                  <input
-                    type="text"
-                    value={heServerIPv6}
-                    onChange={(e) => setHeServerIPv6(e.target.value)}
-                    placeholder="例如：2001:470:6c:184::1"
-                    className="w-full rounded-md border border-gray-300 dark:border-gray-700 px-3 py-2 bg-white dark:bg-gray-900"
-                  />
-                </div>
-                <div className="md:col-span-2 text-xs text-gray-500">
-                  注：若位于支持协议41的防火墙后，请使用防火墙分配的 DHCP IPv4 作为 local，而不是提交给 HE 的 IPv4。
-                </div>
+                {/* 不一致提示与一键修复 */}
+                {heStatus && (
+                  <div className={`md:col-span-2 p-3 rounded border text-sm ${heStatus.hasDefaultViaHe ? 'border-green-200 bg-green-50 dark:bg-green-900/10' : 'border-yellow-200 bg-yellow-50 dark:bg-yellow-900/10'}`}>
+                    <div>当前隧道参数：remote {heStatus.currentRemoteIPv4 || '-'}，local {heStatus.currentLocalIPv4 || '-'}，默认路由经 he-ipv6：{heStatus.hasDefaultViaHe ? '是' : '否'}</div>
+                    {heMismatch && (
+                      <div className="mt-1 text-yellow-700 dark:text-yellow-300">
+                        {heMismatch.local && <div>{heMismatch.local}</div>}
+                        {heMismatch.remote && <div>{heMismatch.remote}</div>}
+                      </div>
+                    )}
+                    <div className="mt-2 flex gap-2">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!heRemote || !heLocalIPv4 || !heClientIPv6 || !heServerIPv6) {
+                            alert('请先填写完整隧道参数');
+                            return;
+                          }
+                          setIsLoading(true);
+                          try {
+                            const res = await fetch('/api/network/ipv6-tunnel', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ remote: heRemote, local: heLocalIPv4, clientIPv6: heClientIPv6, serverIPv6: heServerIPv6, force: true })
+                            });
+                            const data = await res.json();
+                            if (!res.ok) throw new Error(data.message || '修复失败');
+                            setHeAppliedVia(data.appliedVia || '');
+                            await fetchHeTunnelStatus();
+                            alert('隧道已一键修复并应用');
+                          } catch (e) {
+                            alert(`修复失败: ${e instanceof Error ? e.message : '未知错误'}`);
+                          } finally {
+                            setIsLoading(false);
+                          }
+                        }}
+                        className="rounded-full bg-indigo-600 text-white px-4 py-2 font-medium hover:bg-indigo-700 transition-colors disabled:bg-indigo-400"
+                        disabled={isLoading}
+                      >
+                        {isLoading ? '处理中...' : '一键修复隧道（覆盖内核参数）'}
+                      </button>
+                      {heAppliedVia && <span className="text-xs text-gray-500 self-center">最近应用方式：{heAppliedVia}</span>}
+                    </div>
+                  </div>
+                )}
                 <div className="flex gap-2 md:col-span-2">
                   <button
                     type="button"
@@ -1293,6 +1310,12 @@ export default function Home() {
               <div className="text-sm text-gray-600 dark:text-gray-300">
                 <div>启用: {heStatus.enabled ? '是' : '否'}，接口: he-ipv6，状态: {heStatus.ifaceUp ? 'UP' : 'DOWN'}</div>
                 {heStatus.defaultV6 && <div>默认 IPv6 网关: {heStatus.defaultV6}</div>}
+                {heStatus.currentLocalIPv4 && heStatus.currentRemoteIPv4 && (
+                  <div>内核隧道: local {heStatus.currentLocalIPv4} / remote {heStatus.currentRemoteIPv4}</div>
+                )}
+                {heStatus.hasDefaultViaHe !== undefined && (
+                  <div>默认路由经 he-ipv6: {heStatus.hasDefaultViaHe ? '是' : '否'}</div>
+                )}
               </div>
             )}
           </div>

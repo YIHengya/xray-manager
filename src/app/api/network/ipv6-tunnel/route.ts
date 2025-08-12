@@ -28,6 +28,43 @@ function buildNetplanYaml(params: { remote: string; local: string; clientIPv6: s
   return yaml;
 }
 
+async function readTunnelParams(): Promise<{ currentLocalIPv4?: string; currentRemoteIPv4?: string; }> {
+  try {
+    const { stdout } = await execPromise('ip tunnel show he-ipv6');
+    const line = stdout.trim();
+    const mRemote = line.match(/remote\s+([0-9.]+)/);
+    const mLocal = line.match(/local\s+([0-9.]+)/);
+    return {
+      currentLocalIPv4: mLocal ? mLocal[1] : undefined,
+      currentRemoteIPv4: mRemote ? mRemote[1] : undefined
+    };
+  } catch (_) {
+    return {};
+  }
+}
+
+async function hasDefaultRouteViaHe(): Promise<boolean> {
+  try {
+    const { stdout } = await execPromise("ip -6 route show default | grep he-ipv6 || true");
+    return stdout.trim().length > 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function kernelApplyTunnel(remote: string, local: string, clientIPv6WithPrefix: string, serverIPv6: string) {
+  const cmds = [
+    'ip link set he-ipv6 down 2>/dev/null || true',
+    'ip tunnel del he-ipv6 2>/dev/null || true',
+    `ip tunnel add he-ipv6 mode sit remote ${remote} local ${local} ttl 255`,
+    'ip link set he-ipv6 up',
+    'ip addr flush dev he-ipv6',
+    `ip addr add ${clientIPv6WithPrefix} dev he-ipv6`,
+    `ip -6 route replace default via ${serverIPv6} dev he-ipv6 metric 1024`,
+  ].join(' && ');
+  await execPromise(cmds);
+}
+
 export async function GET() {
   try {
     const enabled = existsSync(NETPLAN_TUNNEL_PATH);
@@ -66,13 +103,19 @@ export async function GET() {
       defaultV6 = stdout.trim();
     } catch (_) {}
 
+    const { currentLocalIPv4, currentRemoteIPv4 } = await readTunnelParams();
+    const defaultViaHe = await hasDefaultRouteViaHe();
+
     return NextResponse.json({
       enabled,
       content,
       ifaceUp,
       defaultV6,
       tunnelClientIPv6,
-      tunnelPrefix64
+      tunnelPrefix64,
+      currentLocalIPv4,
+      currentRemoteIPv4,
+      hasDefaultViaHe: defaultViaHe
     });
   } catch (error) {
     return NextResponse.json({ message: '查询隧道状态失败', error: String(error) }, { status: 500 });
@@ -101,11 +144,13 @@ export async function POST(request: Request) {
         const { stdout } = await execPromise('ip -6 addr show he-ipv6');
         ifaceUp = stdout.trim().length > 0;
       } catch (_) {}
-      return NextResponse.json({ message: '隧道 YAML 已应用', ifaceUp });
+      const { currentLocalIPv4, currentRemoteIPv4 } = await readTunnelParams();
+      const defaultViaHe = await hasDefaultRouteViaHe();
+      return NextResponse.json({ message: '隧道 YAML 已应用', ifaceUp, currentLocalIPv4, currentRemoteIPv4, hasDefaultViaHe: defaultViaHe });
     }
 
     // 方案二：字段化输入
-    const { remote, local, clientIPv6, serverIPv6 } = body;
+    const { remote, local, clientIPv6, serverIPv6, force } = body as { remote: string; local: string; clientIPv6: string; serverIPv6: string; force?: boolean };
 
     if (!remote || !local || !clientIPv6 || !serverIPv6) {
       return NextResponse.json({ message: '缺少必要参数: remote, local, clientIPv6, serverIPv6' }, { status: 400 });
@@ -141,14 +186,32 @@ export async function POST(request: Request) {
       }
     }
 
-    // Verify
+    // Verify & optionally force kernel apply
+    const clientWithPrefix = ensureIPv6WithPrefix(clientIPv6, 64);
+    let appliedVia: 'netplan' | 'kernel-fallback' | 'kernel-forced' = 'netplan';
+
+    const { currentLocalIPv4, currentRemoteIPv4 } = await readTunnelParams();
+    const mismatch = currentLocalIPv4 !== local || currentRemoteIPv4 !== remote;
+
+    if (force || mismatch) {
+      try {
+        await kernelApplyTunnel(remote, local, clientWithPrefix, serverIPv6);
+        appliedVia = force ? 'kernel-forced' : 'kernel-fallback';
+      } catch (e) {
+        // Even if kernel apply failed, continue to report status below
+      }
+    }
+
+    // Probe final status
+    const { currentLocalIPv4: finalLocal, currentRemoteIPv4: finalRemote } = await readTunnelParams();
+    const defaultViaHe = await hasDefaultRouteViaHe();
     let ifaceUp = false;
     try {
       const { stdout } = await execPromise('ip -6 addr show he-ipv6');
       ifaceUp = stdout.trim().length > 0;
     } catch (_) {}
 
-    return NextResponse.json({ message: '隧道已创建并应用', ifaceUp });
+    return NextResponse.json({ message: '隧道已创建并应用', ifaceUp, appliedVia, currentLocalIPv4: finalLocal, currentRemoteIPv4: finalRemote, hasDefaultViaHe: defaultViaHe });
   } catch (error) {
     return NextResponse.json({ message: '创建隧道失败', error: String(error) }, { status: 500 });
   }
@@ -165,6 +228,11 @@ export async function DELETE() {
     } catch (_) {
       await execPromise('netplan apply');
     }
+
+    // 清理内核隧道状态，避免旧参数残留
+    try {
+      await execPromise('ip link set he-ipv6 down 2>/dev/null || true && ip tunnel del he-ipv6 2>/dev/null || true');
+    } catch (_) {}
 
     return NextResponse.json({ message: '隧道配置已移除' });
   } catch (error) {
